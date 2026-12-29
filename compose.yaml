@@ -11,6 +11,7 @@ services:
       ACME_EMAIL: ${ACME_EMAIL:-}
       ACME_AGREE_TOS: ${ACME_AGREE_TOS:-false}
       ACME_STAGING: ${ACME_STAGING:-true}
+      ACME_DIRECTORY_URL: ${ACME_DIRECTORY_URL:-}
     volumes:
       - ${CONFIG_DIR:-./examples/minimal}:/config:ro
       - ./certificates:/certificates:ro

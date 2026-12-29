@@ -27,6 +27,7 @@ certificates/
 
 - `_acme/<окружение>/account.key` и `account.json` для повторного использования регистрации.
 - `_state/orders/`, `retries.json`, `ari.json` и версия формата для production.
+- `_state/replaced/` для идентификаторов, отклонённых УЦ с ошибкой `alreadyReplaced`. Менеджер удаляет отметку после успешного выпуска.
 - `_config/last-known-good/` с проверенной конфигурацией и снимком разобранных исходников.
 - `_groups/<группа>/metadata.json` и относительная ссылка `current` на активную пару.
 - `_groups/<группа>/{external,letsencrypt,self-signed}/versions/` с PEM-файлами и метаданными отдельных версий.

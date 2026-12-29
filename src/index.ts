@@ -39,6 +39,15 @@ async function main() {
         else console.log(body);
       });
   });
+  const seconds = command === 'renew' ? 900 : ['health', 'status'].includes(command) ? 5 : 60;
+  const timer = setTimeout(() => {
+    req.destroy(
+      Error(
+        command + ' timed out after ' + seconds + 's. Check status and logs for ongoing operations.',
+      ),
+    );
+  }, seconds * 1000);
+  req.once('close', () => clearTimeout(timer));
   req.on('error', (e) => {
     console.error(e.message);
     process.exitCode = 1;

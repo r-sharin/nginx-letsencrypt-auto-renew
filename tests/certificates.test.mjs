@@ -152,3 +152,42 @@ test('429 persists Retry-After even across a forced manual request', async () =>
   assert.ok(restarted.retries.web.next_attempt >= before + hour);
   await assert.rejects(restarted.run(g, active, true), /Retry-After/);
 });
+
+test('ARI throttling survives restart without throttling the order endpoint', async (t) => {
+  const dir = join(tempState, 'ari-throttle');
+  const original = acme.axios.defaults.adapter;
+  t.after(() => {
+    acme.axios.defaults.adapter = original;
+  });
+  let requests = 0;
+  acme.axios.defaults.adapter = async (config) => {
+    requests++;
+    return { config, status: 503, headers: { 'retry-after': '120' }, data: { detail: 'busy' } };
+  };
+  const current = await make('letsencrypt', Date.now() + day);
+  const before = Date.now();
+  await new Scheduler(dir).refresh(g, current);
+  const s = new Scheduler(dir, async () => current);
+  assert.match(s.ari.web.last_error, /503/);
+  assert.ok(s.ari.web.next_check >= before + 120000);
+  await s.refresh({ ...g, name: 'other' }, current);
+  assert.equal(await s.run(g, current, true), true);
+  assert.equal(requests, 1);
+});
+
+test('reject HTTP renewalInfo supplied by a valid directory', async (t) => {
+  const original = acme.axios.defaults.adapter;
+  t.after(() => {
+    acme.axios.defaults.adapter = original;
+  });
+  let requests = 0;
+  acme.axios.defaults.adapter = async (config) => {
+    requests++;
+    return { config, status: 200, headers: {}, data: { renewalInfo: 'http://ari.invalid/info' } };
+  };
+  const s = new Scheduler(join(tempState, 'ari-http'));
+  await s.refresh(g, await make('letsencrypt', Date.now() + day));
+  assert.equal(requests, 1);
+  assert.match(s.ari.web.last_error, /HTTPS/);
+  assert.equal(s.ari.web.at, undefined);
+});

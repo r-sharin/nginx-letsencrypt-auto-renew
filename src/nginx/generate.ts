@@ -3,7 +3,22 @@ import { named, literal, render, parseNginx, type Directive } from './parser.js'
 
 export const challengeRoot = '/run/nginx-auto-ssl/webroot';
 const challengePrefix = '/.well-known/acme-challenge/';
-const challenge = `location ^~ ${challengePrefix} { root ${challengeRoot}; default_type text/plain; try_files $uri =404; }`;
+const challenge = `location ^~ ${challengePrefix} {
+  root ${challengeRoot};
+  auth_basic off;
+  auth_request off;
+  allow all;
+  default_type text/plain;
+  try_files $uri =404;
+}`;
+// Only literal DNS names can reach this generator. Never reflect a default
+// server's unmatched Host in Location, even for a shared SAN certificate.
+function redirectLocation(hosts: string[]) {
+  const rules = hosts
+    .map((host) => `if ($host = ${host}) { return 308 https://${host}$request_uri; }`)
+    .join('\n');
+  return `location / { ${rules} return 404; }`;
+}
 const httpPort = /^(.*:)?80$/;
 const port = (d: Directive) => literal(d.words[1] ?? '');
 const tls = (d: Directive) => d.words.includes('ssl');
@@ -20,6 +35,52 @@ type Block = {
   plain: boolean;
   policies: Resolved[];
 };
+
+const canonical = (address: string) => address.replace(/^(?:0\.0\.0\.0|\*):/, '');
+const family = (address: string) => (address.startsWith('[') ? 'v6' : 'v4');
+
+function missingHttp(blocks: Block[], challenges: Set<string>) {
+  const extra = new Map<string, Map<string, boolean>>();
+  const existing = new Map<string, Set<string>>();
+  for (const b of blocks.filter((b) => b.plain)) {
+    for (const host of b.hosts) {
+      const families = existing.get(host) ?? new Set<string>();
+      if (!b.listens.length) families.add('v4');
+      for (const l of b.listens) {
+        if (tls(l) || !httpPort.test(port(l))) continue;
+        families.add(family(port(l)));
+        if (l.words.includes('ipv6only=off')) families.add('v4');
+      }
+      existing.set(host, families);
+    }
+  }
+  for (const b of blocks.filter((b) => b.secure)) {
+    b.hosts.forEach((host, i) => {
+      const redirect = b.policies[i].http === 'redirect';
+      if (!redirect && !challenges.has(host)) return;
+      const listeners = b.listens.filter(
+        (l) => tls(l) && /(^|:)443$/.test(port(l)) && !port(l).startsWith('unix:'),
+      );
+      if (redirect && !existing.has(host) && (!dns(host) || !listeners.length))
+        throw Error('Redirect requires a literal name on port 443: ' + host);
+      for (const l of listeners) {
+        const addresses = [canonical(port(l).replace(/443$/, '80'))];
+        if (addresses[0] === '[::]:80' && l.words.includes('ipv6only=off')) addresses.push('80');
+        for (const address of addresses) {
+          if (existing.get(host)?.has(family(address))) continue;
+          if (!dns(host)) throw Error('Expected literal name: ' + host);
+          const sockets = extra.get(host) ?? new Map<string, boolean>();
+          sockets.set(address, redirect || !!sockets.get(address));
+          extra.set(host, sockets);
+        }
+      }
+    });
+  }
+  // YAML-only names have no listener to inherit.
+  for (const host of challenges)
+    if (!existing.has(host) && !extra.has(host)) extra.set(host, new Map([['80', false]]));
+  return extra;
+}
 
 function withChallenge(body: Directive[]): Directive[] {
   if (named(body, 'location').some((d) => d.words.some((w) => literal(w).startsWith(challengePrefix))))
@@ -71,12 +132,16 @@ export function plan(tree: Directive[], config: Config, warn: (s: string) => voi
     return { body, hosts, listens, secure, plain, policies };
   });
   config.finish();
-  const clear = new Set(blocks.filter((b) => b.plain).flatMap((b) => b.hosts));
   const encrypted = new Set(blocks.filter((b) => b.secure).flatMap((b) => b.hosts));
   const challenges = new Set([...config.groups.values()].filter(acme).flatMap((g) => g.domains));
-  const extra = new Map<string, string>();
+  const extra = missingHttp(blocks, challenges);
+  const defaults = new Set(
+    blocks
+      .flatMap((b) => b.listens)
+      .filter((l) => l.words.includes('default_server') || l.words.includes('default'))
+      .map((l) => canonical(port(l))),
+  );
   const endpoints = new Map<string, string>();
-  for (const h of challenges) if (!clear.has(h)) extra.set(h, 'return 404;');
   for (const b of blocks.filter((block) => block.secure)) {
     b.hosts.forEach((host, i) => {
       const p = b.policies[i];
@@ -107,11 +172,6 @@ export function plan(tree: Directive[], config: Config, warn: (s: string) => voi
         if (plain && !encrypted.has(host) && p.https === 'generate' && p.ssl === 'off')
           warn(host + ': HTTPS generation skipped, ssl is off');
         const redirect = p.http === 'redirect';
-        if (redirect && secure && !clear.has(host)) {
-          if (!dns(host) || !listens.some((x) => tls(x) && /(^|:)443$/.test(port(x))))
-            throw Error('Redirect requires a literal name on port 443: ' + host);
-          extra.set(host, 'return 308 https://' + host + '$request_uri;');
-        }
         if (redirect && plain && !gen)
           warn(
             host +
@@ -181,26 +241,28 @@ export function plan(tree: Directive[], config: Config, warn: (s: string) => voi
             )
           )
             throw Error('Unsupported automatic listen conversion: ' + p.group);
-          const tlsList = (sockets.length ? sockets : [{ words: ['listen', '80'] }]).map((l) => ({
-            words: ['listen', port(l).replace(/80$/, '443'), 'ssl', ...l.words.slice(2)],
-          }));
+          const tlsList = (sockets.length ? sockets : [{ words: ['listen', '80'] }]).map((l) => {
+            const address = port(l).replace(/80$/, '443');
+            const options = l.words
+              .slice(2)
+              .filter((w) => w !== 'default_server' || !defaults.has(canonical(address)));
+            return { words: ['listen', address, 'ssl', ...options] };
+          });
           snippets.push(render([{ words: ['server'], body: addTls([...tlsList, label, ...rest]) }]));
-          if (redirect)
-            existing = [
-              ...sockets,
-              label,
-              ...parseNginx('location / { return 308 https://$host$request_uri; }'),
-            ];
+          if (redirect) existing = [...sockets, label, ...parseNginx(redirectLocation(part.hosts))];
         } else if (secure && p.ssl !== 'off') existing = addTls(existing);
         if (auth) existing = withChallenge(existing);
         snippets.push(render([{ words: ['server'], body: existing }]));
       }
     }
     const snippets: string[] = [];
-    for (const [host, action] of extra) {
-      snippets.push(
-        `server { listen 80; server_name ${host}; ${challenges.has(host) ? challenge : ''} location / { ${action} } }\n`,
-      );
+    for (const [host, sockets] of extra) {
+      for (const [address, redirect] of sockets) {
+        const location = redirect ? redirectLocation([host]) : 'location / { return 404; }';
+        snippets.push(
+          `server { listen ${address}; server_name ${host}; ${challenges.has(host) ? challenge : ''} ${location} }\n`,
+        );
+      }
     }
     return tree
       .map((node) => {

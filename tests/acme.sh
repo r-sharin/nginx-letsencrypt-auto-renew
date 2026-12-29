@@ -33,8 +33,8 @@ groups:
     domains: [one.test, two.test]
 EOF
 start() {
- nginx-auto-ssl start > /tmp/server.log 2>&1 &
- app=$!
+  "$@" start >>/tmp/server.log 2>&1 &
+  app=$!
   for i in $(seq 1 20); do
     if nginx-auto-ssl health >/dev/null 2>&1; then return; fi
     kill -0 "$app"
@@ -47,7 +47,12 @@ serial() {
  openssl s_client -connect 127.0.0.1:443 -servername "$1" </dev/null 2>/dev/null | openssl x509 -noout -serial
 }
 trap 'cat server.log; tail -15 ca.log' EXIT
-start
+if [ -n "${UPGRADE_FROM:-}" ]; then
+  test "$(node /opt/previous/dist/index.js --version)" = "nginx-auto-ssl $UPGRADE_FROM"
+  start node /opt/previous/dist/index.js
+else
+  start nginx-auto-ssl
+fi
 for i in $(seq 1 24); do
  if nginx-auto-ssl status --json | grep -q '"source": "letsencrypt"'; then break; fi
  sleep 1
@@ -58,7 +63,9 @@ test "$first" = "$(serial two.test)"
 test "$(wget --no-check-certificate -qO- https://one.test/)" = 'ACME OK'
 grep -q 'renewalInfo' ca.log
 stop
-start
+sha256sum /var/lib/nginx-auto-ssl/_acme/custom-*/account.* >account.sha256
+start nginx-auto-ssl
+sha256sum -c account.sha256
 test "$first" = "$(serial one.test)"
 test "$(grep -c 'Issued certificate serial' ca.log)" = 1
 # Reject the reload after issuance. Restart must reuse the pending order result.
@@ -72,13 +79,17 @@ pending=$(readlink "$le/pending")
 test "$pending" != "$previous"
 stop
 mv saved.key tls.key
-start
+start nginx-auto-ssl
 test "$(readlink "$le/current")" = "$pending"
 test ! -L "$le/pending"
 test "$(grep -c 'Issued certificate serial' ca.log)" = 2
 restored=$(serial one.test)
 test "$first" != "$restored"
 nginx-auto-ssl renew web --force
+for i in $(seq 1 10); do
+ if [ "$(serial one.test)" != "$restored" ]; then break; fi
+ sleep 0.2
+done
 second=$(serial one.test)
 test "$restored" != "$second"
 sed -i '/ssl: letsencrypt/a\    renew: 99.99%' /config/nginx-auto-ssl.yaml
@@ -103,6 +114,7 @@ echo "$names" | grep -q one.test
 if echo "$names" | grep -q two.test; then exit 1; fi
 nginx-auto-ssl health
 nginx-auto-ssl status --json
+sha256sum -c account.sha256
 stop
 trap - EXIT
 echo 'ACME SAN issuance, ARI, persisted restart, manual and scheduled renewal, SAN reduction OK'

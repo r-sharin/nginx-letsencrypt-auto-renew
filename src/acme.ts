@@ -1,5 +1,16 @@
 import * as fs from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  AlreadyReplaced,
+  RateLimit,
+  ariDeadline,
+  directoryUrl,
+  matchesDomain,
+  retryAfter,
+  type Scope,
+} from './acme-http.js';
+export { retryAfter } from './acme-http.js';
 import acme, { type Order } from 'acme-client';
 import { AuthorityKeyIdentifierExtension, X509Certificate as ParsedCertificate } from '@peculiar/x509';
 import type { X509Certificate } from 'node:crypto';
@@ -24,34 +35,26 @@ import {
   type Version,
 } from './storage.js';
 
-const directoryUrl =
-  process.env.ACME_DIRECTORY_URL ??
-  (mode === 'production' ? acme.directory.letsencrypt.production : acme.directory.letsencrypt.staging);
 const home = join(data, '_acme', mode);
 export const tokenDir = join(challengeRoot, '.well-known/acme-challenge');
 const hour = 3600000;
-type Retry = { attempts: number; next_attempt: number; last_error: string; not_before?: number };
-type Schedule = { fingerprint: string; next_check: number; at?: number; identifier?: string };
+type Retry = {
+  attempts: number;
+  next_attempt: number;
+  last_error: string;
+  not_before?: number;
+  limit?: Scope;
+};
+type Schedule = {
+  fingerprint: string;
+  next_check: number;
+  at?: number;
+  identifier?: string;
+  last_error?: string;
+  pause?: number;
+};
 type Pending = { domains: string[]; order: Order; key: string; csr: string };
 export const acmeEnabled = (g: Group) => g.ssl === 'auto' || g.ssl === 'letsencrypt';
-export function retryAfter(value: string | undefined, now = Date.now()) {
-  if (!value) return 0;
-  return /^\d+$/.test(value) ? now + Number(value) * 1000 : Date.parse(value) || 0;
-}
-// Persist the CA's retry time instead of sleeping inside the HTTP library.
-const defaults = acme.axios.defaults as typeof acme.axios.defaults & {
-  acmeSettings: { retryMaxAttempts: number };
-};
-defaults.acmeSettings.retryMaxAttempts = 0;
-defaults.timeout = 15000;
-let rateLimit = 0;
-acme.axios.interceptors.response.use((r) => {
-  if (r.status === 429 || r.status === 503) {
-    rateLimit = retryAfter(r.headers['retry-after']) || Date.now() + hour;
-    throw Error('ACME HTTP ' + r.status + ': ' + (r.data?.detail ?? 'retry later'));
-  }
-  return r;
-});
 export function certificateId(cert: X509Certificate) {
   const aki = new ParsedCertificate(cert.raw).getExtension(AuthorityKeyIdentifierExtension)?.keyId;
   if (!aki) throw Error('Missing authority key identifier');
@@ -70,13 +73,11 @@ async function account() {
       throw Error('Set ACME_AGREE_TOS=true after reviewing CA terms');
     atomic(file, await acme.crypto.createPrivateEcdsaKey());
   }
-  if (new URL(directoryUrl).protocol !== 'https:') throw Error('ACME directory must use HTTPS');
   const client = new acme.Client({
     directoryUrl,
     accountKey: read(file),
     accountUrl: saved.account_url,
-    backoffMin: 1000,
-    backoffMax: 5000,
+    backoffAttempts: 1,
   });
   if (!saved.account_url) {
     if (process.env.ACME_AGREE_TOS !== 'true') throw Error('Missing ACME_AGREE_TOS=true');
@@ -89,6 +90,40 @@ async function account() {
   }
   return client;
 }
+// acme-client otherwise retries even 429/503 inside waitForValidStatus.
+async function poll<T>(readStatus: () => Promise<T>) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await readStatus();
+    } catch (e) {
+      if (attempt === 9 || errorText(e) !== 'Operation is pending or processing') throw e;
+      await delay(Math.min(5000, 1000 * 2 ** attempt));
+    }
+  }
+}
+
+export async function newOrder(
+  client: Pick<acme.Client, 'createOrder'>,
+  g: Group,
+  replaces?: string,
+  directory = state,
+) {
+  const marker = join(directory, 'replaced', g.name + '.json');
+  const identifiers = g.domains.map((value) => ({ type: 'dns' as const, value }));
+  if (replaces && load<string | null>(marker, null) !== replaces) {
+    try {
+      const payload = { identifiers, replaces };
+      return await client.createOrder(payload);
+    } catch (e) {
+      if (!(e instanceof AlreadyReplaced)) throw e;
+      save(marker, replaces);
+      console.warn(g.name + ': predecessor already replaced, next order will omit replaces');
+      if (e.until > Date.now()) throw e;
+    }
+  }
+  return client.createOrder({ identifiers });
+}
+
 async function issue(g: Group, replaces?: string) {
   const client = await account();
   const file = state + '/orders/' + g.name + '.json';
@@ -97,7 +132,8 @@ async function issue(g: Group, replaces?: string) {
     try {
       record.order = await client.getOrder(record.order);
     } catch (e) {
-      if (!/orderNotFound|not found|does not exist/i.test(errorText(e))) throw e;
+      if (e instanceof RateLimit || !/orderNotFound|not found|does not exist/i.test(errorText(e)))
+        throw e;
       record = null;
     }
     if (
@@ -109,11 +145,7 @@ async function issue(g: Group, replaces?: string) {
   if (!record) {
     const key = await acme.crypto.createPrivateEcdsaKey();
     const [, csr] = await acme.crypto.createCsr({ altNames: [...g.domains] }, key);
-    const payload = {
-      identifiers: g.domains.map((value) => ({ type: 'dns', value })),
-      ...(replaces ? { replaces } : {}),
-    };
-    const order = await client.createOrder(payload);
+    const order = await newOrder(client, g, replaces);
     record = { domains: g.domains, order, key: key.toString(), csr: csr.toString('base64') };
     save(file, record);
   }
@@ -128,19 +160,27 @@ async function issue(g: Group, replaces?: string) {
       atomic(file, await client.getChallengeKeyAuthorization(c), 0o644);
       try {
         if (c.status === 'pending') await client.completeChallenge(c);
-        await client.waitForValidStatus(c);
+        await poll(() => client.waitForValidStatus(c));
+      } catch (e) {
+        if (e instanceof RateLimit) throw e;
+        throw Error(
+          'HTTP-01 ' + auth.identifier.value + ': ' + errorText(e) + ' (check DNS and port 80)',
+        );
       } finally {
         fs.rmSync(file, { force: true });
       }
     }
     // The polling response body does not include the order's Location URL.
-    order = { ...(await client.waitForValidStatus(order)), url: order.url };
+    order = { ...(await poll(() => client.waitForValidStatus(order))), url: order.url };
   }
   if (order.status === 'ready')
     order = await client.finalizeOrder(order, Buffer.from(record.csr, 'base64'));
+  if (order.status === 'processing')
+    order = { ...(await poll(() => client.waitForValidStatus(order))), url: order.url };
   const chain = await client.getCertificate(order);
   const v = storeOrder(g, { chain, key: record.key });
   fs.unlinkSync(file);
+  fs.rmSync(join(state, 'replaced', g.name + '.json'), { force: true });
   return v;
 }
 export class Scheduler {
@@ -156,6 +196,37 @@ export class Scheduler {
     this.ariPath = join(directory, 'ari.json');
     this.retries = Object.assign(Object.create(null), load(this.retryPath, {}));
     this.ari = Object.assign(Object.create(null), load(this.ariPath, {}));
+  }
+  // Old retries.json entries without a scope remain local to the original group.
+  wait(g: Group, now = Date.now()) {
+    if (!acmeEnabled(g)) return;
+    const own = this.retries[g.name];
+    let until = 0;
+    let reason = 'backoff';
+    let error = own?.last_error;
+    for (const [name, retry] of Object.entries(this.retries)) {
+      if (!retry.not_before || retry.not_before <= Math.max(now, until)) continue;
+      const limit = retry.limit;
+      if (
+        name !== g.name &&
+        !(
+          limit?.scope === 'account' ||
+          (limit?.scope === 'domain' && limit.names.some((domain) => matchesDomain(g, domain))) ||
+          (limit?.scope === 'set' && limit.names.join() === g.domains.join())
+        )
+      )
+        continue;
+      until = retry.not_before;
+      reason = 'retry_after_' + (limit?.scope ?? 'group');
+      error = retry.last_error;
+    }
+    if (!own && !until) return;
+    const next = Math.max(until, own?.next_attempt ?? 0);
+    if (next > until) {
+      reason = 'backoff';
+      error = own?.last_error;
+    }
+    return { next_attempt: next, not_before: until, last_error: error, reason };
   }
   next(g: Group, current: Version, now = Date.now(), stored?: Version) {
     if (!acmeEnabled(g))
@@ -191,10 +262,18 @@ export class Scheduler {
     if (g.renew !== 'auto' || expires(v) <= now) return;
     const fingerprint = v.cert.fingerprint256;
     const previous = this.ari[g.name];
-    if (previous?.fingerprint === fingerprint && previous.next_check > now) return;
+    if (
+      previous?.fingerprint === fingerprint &&
+      previous.next_check > now &&
+      previous.next_check <= now + 24 * hour
+    )
+      return;
+    if (Object.values(this.ari).some((entry) => entry.pause && entry.pause > now)) return;
     const schedule: Schedule =
       previous?.fingerprint === fingerprint ? previous : { fingerprint, next_check: 0 };
     schedule.next_check = now + 6 * hour;
+    delete schedule.pause;
+    delete schedule.last_error;
     try {
       const dir = await acme.axios.get(directoryUrl);
       const base = dir.data.renewalInfo;
@@ -206,10 +285,20 @@ export class Scheduler {
           b = Date.parse(window.end);
         if (!(a < b && b <= expires(v))) throw Error('Invalid renewal window');
         schedule.at = a + Math.floor(Math.random() * (b - a));
-        schedule.next_check = retryAfter(result.headers['retry-after']) || schedule.next_check;
+        schedule.next_check = ariDeadline(retryAfter(result.headers['retry-after'], now), now);
+      } else {
+        delete schedule.identifier;
+        delete schedule.at;
       }
     } catch (e) {
-      console.warn(g.name + ': ARI unavailable, retaining local deadline: ' + errorText(e));
+      if (e instanceof RateLimit) {
+        schedule.next_check = ariDeadline(e.until, now);
+        if (e.scope(g).scope === 'account') schedule.pause = schedule.next_check;
+      }
+      schedule.last_error = errorText(e);
+      console.warn(
+        g.name + ': ARI unavailable, retry ' + iso(schedule.next_check) + ': ' + errorText(e),
+      );
     }
     this.ari[g.name] = schedule;
     save(this.ariPath, this.ari);
@@ -217,13 +306,13 @@ export class Scheduler {
   async run(g: Group, active: Version, force = false) {
     if (!acmeEnabled(g)) return false;
     const previous = this.retries[g.name];
-    if (previous?.not_before && previous.not_before > Date.now()) {
-      if (force) throw Error('ACME Retry-After until ' + iso(previous.not_before));
+    const wait = this.wait(g);
+    if (wait?.not_before) {
+      if (force) throw Error(g.name + ': ACME Retry-After until ' + iso(wait.not_before));
       return false;
     }
     if (!force && previous?.next_attempt > Date.now()) return false;
     const v = latest(g, 'letsencrypt');
-    rateLimit = 0;
     if (v && covers(v, g)) await this.refresh(g, v);
     const due = this.next(g, active, Date.now(), v);
     if (!force && (due === undefined || due > Date.now())) return false;
@@ -247,8 +336,15 @@ export class Scheduler {
     } catch (e) {
       const attempts = (previous?.attempts ?? 0) + 1;
       const delay = [60, 600, 6000, 86400][Math.min(3, attempts - 1)] * 1000;
+      const rateLimit = e instanceof RateLimit || e instanceof AlreadyReplaced ? e.until : 0;
       const next_attempt = Math.max(Date.now() + delay, rateLimit);
-      this.retries[g.name] = { attempts, next_attempt, last_error: errorText(e), not_before: rateLimit };
+      this.retries[g.name] = {
+        attempts,
+        next_attempt,
+        last_error: errorText(e),
+        not_before: rateLimit,
+        limit: e instanceof RateLimit ? e.scope(g) : undefined,
+      };
       save(this.retryPath, this.retries);
       throw Error(g.name + ': ' + errorText(e) + ', retry ' + iso(next_attempt));
     }

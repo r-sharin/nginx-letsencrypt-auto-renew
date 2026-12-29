@@ -10,8 +10,9 @@ if (process.env.ACME_STAGING !== undefined && !['true', 'false'].includes(proces
   throw Error('ACME_STAGING must be true or false');
 export const socketPath = runtime + '/control.sock';
 export const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
-export const mode = process.env.ACME_DIRECTORY_URL
-  ? 'custom-' + digest(process.env.ACME_DIRECTORY_URL).slice(0, 12)
+export const customDirectory = process.env.ACME_DIRECTORY_URL?.trim() || undefined;
+export const mode = customDirectory
+  ? 'custom-' + digest(customDirectory).slice(0, 12)
   : process.env.ACME_STAGING === 'true'
     ? 'staging'
     : 'production';

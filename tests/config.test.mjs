@@ -76,6 +76,43 @@ test('annotations and IPv6', () => {
   assert.deepEqual(groups.get('web').domains, ['one.test', 'two.test']);
   assert.equal(out.match(/return 308/g).length, 1);
 });
+test('preserve existing HTTP and TLS defaults while generating redirects', () => {
+  const { out } = run(
+    `server {
+    listen 80 default_server;
+    server_name one.test two.test;
+    location / {return 200;}
+  }
+  server {listen 443 ssl default_server; server_name _; ssl_certificate /file; ssl_certificate_key /key;}`,
+    defaults + '\ngroups: {web: {domains: [one.test,two.test]}}',
+  );
+  assert.equal(out.match(/default_server/g).length, 2);
+  assert.match(out, /listen 80 default_server;/);
+  assert.match(out, /return 308 https:\/\/one.test\$request_uri/);
+  assert.match(out, /return 308 https:\/\/two.test\$request_uri/);
+  assert.doesNotMatch(out, /https:\/\/\$host/);
+});
+test('add missing IPv6 challenge listener while preserving explicit IPv4 block', () => {
+  const { out } = run(
+    `server {listen 80; server_name one.test; location / {return 200 "manual";}}
+    server {listen 443 ssl; listen [::1]:443 ssl; server_name one.test;}`,
+    defaults,
+  );
+  assert.equal(out.match(/listen 80;/g).length, 1);
+  assert.match(out, /listen \[::1\]:80;/);
+  assert.match(out, /return 200 "manual";/);
+  assert.equal(out.match(/auth_request off;/g).length, 2);
+});
+test('an explicit HTTPS address is retained for HTTP-01', () => {
+  const { out } = run('server {listen 127.0.0.1:443 ssl; server_name one.test;}', defaults);
+  assert.match(out, /listen 127\.0\.0\.1:80;/);
+  assert.doesNotMatch(out, /listen 80;/);
+});
+test('a dual stack HTTPS listener gets both address families on port 80', () => {
+  const { out } = run('server {listen [::]:443 ssl ipv6only=off; server_name one.test;}', defaults);
+  assert.match(out, /listen \[::\]:80;/);
+  assert.match(out, /listen 80;/);
+});
 test('reject malformed settings, group paths and broken syntax', () => {
   for (const y of [
     'groups: {../bad: {}}',

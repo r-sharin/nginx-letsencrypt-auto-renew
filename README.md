@@ -2,15 +2,15 @@
 
 Один контейнер с NGINX и менеджером сертификатов на TypeScript. NGINX обслуживает трафик. Менеджер читает конфигурацию, импортирует сертификаты, выполняет заказы ACME HTTP-01 и обновляет рабочие файлы без редактирования оригиналов.
 
-## Образ v0.3.2
+## Образ v0.3.3
 
 После публикации в GitHub Container Registry образ для Linux AMD64 и ARM64 можно проверить без запуска сервера.
 
 ```sh
-docker run --rm ghcr.io/r-sharin/nginx-auto-ssl:0.3.2 --version
+docker run --rm ghcr.io/r-sharin/nginx-auto-ssl:0.3.3 --version
 ```
 
-Ожидаемый вывод — `nginx-auto-ssl 0.3.2`. Для запуска готового образа в [compose.yaml](compose.yaml) удалите строку `build: .`, укажите `image: ghcr.io/r-sharin/nginx-auto-ssl:0.3.2` и используйте `docker compose up -d`. [Что входит в выпуск](CHANGELOG.md#v032).
+Ожидаемый вывод — `nginx-auto-ssl 0.3.3`. Для запуска готового образа в [compose.yaml](compose.yaml) удалите строку `build: .`, укажите `image: ghcr.io/r-sharin/nginx-auto-ssl:0.3.3` и используйте `docker compose up -d`. [Что входит в выпуск](CHANGELOG.md#v033).
 
 ## Быстрый старт из исходников
 
@@ -53,6 +53,8 @@ server {
 
 В [compose.yaml](compose.yaml) staging включён по умолчанию. При прямом запуске образа без Compose выберите окружение явно. Без `ACME_STAGING` образ использует production. Без согласия на регистрацию новый аккаунт не создаётся.
 
+Для собственного УЦ задайте в `.env` значение вида `ACME_DIRECTORY_URL=https://ca.example.org/directory`. Пустое значение сохраняет выбор по `ACME_STAGING`. При обновлении с 0.3.2 проверьте `.env` перед пересозданием контейнера. Теперь Compose передаёт эту переменную менеджеру, поэтому непустой URL переключит окружение. Запросы ACME и ARI, включая переходы по перенаправлениям, требуют HTTPS.
+
 ## Что подключать
 
 | Путь в контейнере | Содержимое |
@@ -89,7 +91,10 @@ npm test
 docker build -t nginx-auto-ssl:dev .
 docker run --rm -i --network none --entrypoint sh nginx-auto-ssl:dev < tests/smoke.sh
 docker run --rm -i --network none --entrypoint sh nginx-auto-ssl:dev < tests/reload.sh
+docker run --rm -i --network none --entrypoint sh nginx-auto-ssl:dev < tests/http.sh
 node tests/pebble.mjs
+docker build -f tests/upgrade.Dockerfile -t nginx-auto-ssl:upgrade .
+node tests/pebble.mjs --upgrade
 ```
 
 В PowerShell передавайте скрипты в контейнер без преобразования переводов строк.
@@ -97,14 +102,17 @@ node tests/pebble.mjs
 ```powershell
 cmd.exe /d /c "docker run --rm -i --network none --entrypoint sh nginx-auto-ssl:dev < tests\smoke.sh"
 cmd.exe /d /c "docker run --rm -i --network none --entrypoint sh nginx-auto-ssl:dev < tests\reload.sh"
+cmd.exe /d /c "docker run --rm -i --network none --entrypoint sh nginx-auto-ssl:dev < tests\http.sh"
 ```
 
 `tests/reload.sh` проверяет обновление цепочки, ротацию ручных PEM, восстановление после отклонённого изменения SAN и ошибку reload при занятом порте. Тест ACME загружает официальный Pebble для Linux AMD64, проверяет SHA-256, запускает его и NGINX в одном контейнере без внешней сети. Он проверяет SAN, ARI, повторное применение выданного сертификата после сбоя, ручное и плановое продление. Публичный CA не используется.
 
+`tests/http.sh` проверяет IPv6, защиту сайта, автоматические редиректы и таймаут CLI. В режиме `--upgrade` тест Pebble сначала запускает менеджер из образа 0.3.2, затем текущую версию с тем же анонимным томом. Проверяются серийный номер, файлы аккаунта и продление. Рабочие тома не используются.
+
 ## Публикация в GHCR
 
-После `npm test` выполните `npm run check:release -- v0.3.2`. Проверка сверяет тег с версией приложения, lock-файлом, собранной CLI и заголовком в [истории выпусков](CHANGELOG.md).
+После `npm test` выполните `npm run check:release -- v0.3.3`. Проверка сверяет тег с версией приложения, lock-файлом, собранной CLI и заголовком в [истории выпусков](CHANGELOG.md).
 
-[GitHub Actions](.github/workflows/ci.yml) публикует образ только при отправке тега `v0.3.2` для этой версии. Обе архитектуры должны пройти тесты, включая проверку версии внутри контейнера. На AMD64 дополнительно запускается Pebble. Обычный push ветки и ручной запуск workflow выполняют только проверки.
+[GitHub Actions](.github/workflows/ci.yml) публикует образ только при отправке тега `v0.3.3` для этой версии. Обе архитектуры должны пройти тесты, включая проверку версии внутри контейнера. На AMD64 дополнительно запускается Pebble. Обычный push ветки и ручной запуск workflow выполняют только проверки.
 
-Для публикации используется `GITHUB_TOKEN` с правом `packages: write`. Образ получает теги `0.3.2`, `v0.3.2` и `latest`. После первой публикации проверьте видимость пакета в GitHub Packages и состав образа командой `docker buildx imagetools inspect ghcr.io/r-sharin/nginx-auto-ssl:0.3.2`.
+Для публикации используется `GITHUB_TOKEN` с правом `packages: write`. Образ получает теги `0.3.3`, `v0.3.3` и `latest`. После первой публикации проверьте видимость пакета в GitHub Packages и состав образа командой `docker buildx imagetools inspect ghcr.io/r-sharin/nginx-auto-ssl:0.3.3`.

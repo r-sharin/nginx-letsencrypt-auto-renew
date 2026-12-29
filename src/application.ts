@@ -55,7 +55,8 @@ export async function start() {
   });
   function status() {
     return [...current.values()].map(({ g, v }) => {
-      const retry = scheduler.retries[g.name];
+      const retry = scheduler.wait(g);
+      const ari = acmeEnabled(g) && g.renew === 'auto' ? scheduler.ari[g.name] : undefined;
       const due = scheduler.next(g, v);
       const left = expires(v) - Date.now();
       return {
@@ -75,6 +76,10 @@ export async function start() {
         next_renewal_at: due === undefined ? null : due ? iso(due) : 'now',
         next_attempt: retry ? iso(retry.next_attempt) : null,
         last_error: retry?.last_error ?? null,
+        wait_reason: retry?.reason ?? null,
+        retry_after: retry?.not_before ? iso(retry.not_before) : null,
+        ari_error: ari?.last_error ?? null,
+        ari_next_check: ari?.next_check ? iso(ari.next_check) : null,
       };
     });
   }
@@ -268,7 +273,7 @@ export async function start() {
       for (const { g, v } of current.values()) {
         const due = scheduler.next(g, v);
         if (due === undefined) continue;
-        next = Math.min(next, Math.max(due, scheduler.retries[g.name]?.next_attempt ?? 0));
+        next = Math.min(next, Math.max(due, scheduler.wait(g)?.next_attempt ?? 0));
       }
     })
       .catch((e) => warn('Update rejected: ' + errorText(e)))
