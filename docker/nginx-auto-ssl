@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/local/bin/node /opt/nginx-auto-ssl/dist/index.js "$@"

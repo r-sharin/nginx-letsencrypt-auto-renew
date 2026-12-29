@@ -1,0 +1,4 @@
+groups:
+  corporate:
+    ssl: external
+    domains: [office.example.com, mail.example.com]

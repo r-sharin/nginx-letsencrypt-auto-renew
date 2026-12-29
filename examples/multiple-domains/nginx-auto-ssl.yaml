@@ -1,0 +1,17 @@
+defaults:
+  ssl: auto
+  http: redirect
+  https: generate
+
+groups:
+  website:
+    domains:
+      - example.com
+      - www.example.com
+      - api.example.com:
+          http: manual
+    renew: 20%
+
+  admin.example.com:
+    ssl: letsencrypt
+    renew: auto

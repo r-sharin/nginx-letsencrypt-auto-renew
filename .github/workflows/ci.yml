@@ -1,0 +1,65 @@
+name: Test and publish
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: npm run check:release -- "$GITHUB_REF_NAME"
+      - run: docker compose config --quiet
+      - run: docker build -t nginx-auto-ssl:dev .
+      - name: Verify the image version
+        run: test "$(docker run --rm --network none nginx-auto-ssl:dev --version)" = "$(node dist/index.js --version)"
+      - run: docker run --rm --network none -i --entrypoint sh nginx-auto-ssl:dev < tests/smoke.sh
+      - if: runner.arch == 'X64'
+        run: node tests/pebble.mjs
+
+  publish:
+    needs: test
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/nginx-auto-ssl
+          flavor: latest=true
+          tags: |
+            type=semver,pattern={{version}}
+            type=ref,event=tag
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

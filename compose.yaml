@@ -1,0 +1,19 @@
+services:
+  nginx:
+    build: .
+    image: nginx-auto-ssl:local
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      ACME_AGREE_TOS: ${ACME_AGREE_TOS:-false}
+      ACME_STAGING: ${ACME_STAGING:-true}
+    volumes:
+      - ${CONFIG_DIR:-./examples/minimal}:/config:ro
+      - ./certificates:/certificates:ro
+      - data:/var/lib/nginx-auto-ssl
+volumes:
+  data:
