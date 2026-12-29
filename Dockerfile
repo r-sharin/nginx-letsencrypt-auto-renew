@@ -11,7 +11,7 @@ RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
 
 FROM ${NGINX_IMAGE}
 LABEL org.opencontainers.image.title="nginx-auto-ssl" \
-      org.opencontainers.image.description="NGINX with automatic ACME HTTP-01 renewal and external certificate management" \
+      org.opencontainers.image.description="NGINX with ACME HTTP-01, Beget DNS-01 and external certificate management" \
       org.opencontainers.image.source="https://github.com/r-sharin/nginx-letsencrypt-auto-renew"
 ENV NJS_VERSION=1.0.2 NJS_RELEASE=1
 RUN apk add --no-cache libstdc++ libgcc libatomic openssl ca-certificates

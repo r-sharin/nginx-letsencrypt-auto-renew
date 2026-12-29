@@ -1,5 +1,6 @@
 import { isIP } from 'node:net';
 import { parse } from 'yaml';
+import { provider, providerName, type Provider } from './provider.js';
 
 export type Policy = {
   ssl: 'off' | 'auto' | 'letsencrypt' | 'external' | 'self-signed';
@@ -7,11 +8,25 @@ export type Policy = {
   https: 'manual' | 'generate';
   renew: string;
   serve: 'on' | 'off';
+  challenge: 'http-01' | 'dns-01';
+  dns_provider?: string;
 };
 export type Override = Partial<Policy> & { group?: string };
-export type Group = { name: string; domains: string[]; ssl: Policy['ssl']; renew: string };
-const base: Policy = { ssl: 'off', http: 'manual', https: 'manual', renew: 'auto', serve: 'on' };
+export type Group = Pick<Policy, 'ssl' | 'renew' | 'challenge'> & {
+  name: string;
+  domains: string[];
+  provider?: Provider;
+};
+const base: Policy = {
+  ssl: 'off',
+  http: 'manual',
+  https: 'manual',
+  renew: 'auto',
+  serve: 'on',
+  challenge: 'http-01',
+};
 const choices = {
+  challenge: ['http-01', 'dns-01'],
   ssl: ['auto', 'external', 'letsencrypt', 'self-signed', 'off'],
   http: ['manual', 'redirect'],
   https: ['manual', 'generate'],
@@ -30,6 +45,7 @@ export function dns(s: string) {
     s.split('.').every((p) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(p))
   );
 }
+export const wildcard = (s: string) => s.startsWith('*.') && s.length <= 253 && dns(s.slice(2));
 function groupName(s: string) {
   if (!/^[a-z0-9][a-z0-9._-]{0,252}$/.test(s) || s.includes('..')) throw Error('Invalid group: ' + s);
   return s;
@@ -40,7 +56,8 @@ export function settings(input: unknown, at: string, extra: string[] = []): Over
   for (const [k, v] of Object.entries(values)) {
     if (extra.includes(k)) continue;
     if (typeof v !== 'string') throw Error(at + ': expected string for ' + k);
-    if (k === 'renew') {
+    if (k === 'dns_provider') providerName(v);
+    else if (k === 'renew') {
       if (
         v !== 'auto' &&
         (!/^\d{1,2}(?:\.\d+)?%$/.test(v) || parseFloat(v) <= 0 || parseFloat(v) >= 100)
@@ -61,7 +78,7 @@ export function markers(lines: string[]) {
     if (words[0] === 'domain') {
       words.shift();
       const name = words.shift()?.toLowerCase() ?? '';
-      if (!dns(name)) throw Error('Invalid #@@ domain ' + name);
+      if (!dns(name) && !wildcard(name)) throw Error('Invalid #@@ domain ' + name);
       target = perName.get(name) ?? {};
       perName.set(name, target);
     }
@@ -77,10 +94,13 @@ export class Config {
   private members = new Map<string, Member[]>();
   private declared = new Map<string, string[]>();
   groups = new Map<string, Group>();
+  private providers = new Map<string, Provider>([['beget', provider('beget', {})]]);
   constructor(source: string) {
-    const doc = mapping(parse(source, { maxAliasCount: 50 }) ?? {}, 'config');
+    const doc = mapping(parse(source, { maxAliasCount: 50, prettyErrors: false }) ?? {}, 'config');
     for (const key of Object.keys(doc))
-      if (!['defaults', 'groups'].includes(key)) throw Error('Unknown key: ' + key);
+      if (!['defaults', 'groups', 'dns_providers'].includes(key)) throw Error('Unknown key: ' + key);
+    for (const [name, value] of Object.entries(mapping(doc.dns_providers ?? {}, 'dns_providers')))
+      this.providers.set(name, provider(name, mapping(value, name)));
     this.defaults = { ...base, ...settings(doc.defaults ?? {}, 'defaults') };
     for (const [name, value] of Object.entries(mapping(doc.groups ?? {}, 'groups'))) {
       groupName(name);
@@ -95,12 +115,19 @@ export class Config {
         if (pairs.length !== 1) throw Error('Expected one domain per list item in ' + name);
         const [raw, params] = pairs[0],
           host = raw.toLowerCase();
-        if (!dns(host) || names.includes(host))
+        if ((!dns(host) && !wildcard(host)) || names.includes(host))
           throw Error('Invalid or duplicate domain ' + host + ' in ' + name);
         names.push(host);
         const p = { ...policy, ...settings(params ?? {}, host) };
-        if (list.length > 1 && (p.renew !== policy.renew || p.ssl !== policy.ssl))
-          throw Error('Shared ssl and renew must match group ' + name);
+        if (wildcard(host) && p.challenge !== 'dns-01') throw Error('Wildcard requires dns-01: ' + host);
+        if (
+          list.length > 1 &&
+          (p.renew !== policy.renew ||
+            p.ssl !== policy.ssl ||
+            p.challenge !== policy.challenge ||
+            p.dns_provider !== policy.dns_provider)
+        )
+          throw Error('Shared ssl, renew, challenge and dns_provider must match group ' + name);
         this.members.set(host, [...(this.members.get(host) ?? []), { group: name, policy: p }]);
         if (p.serve === 'off') this.attach(name, host, p);
       }
@@ -109,8 +136,24 @@ export class Config {
   }
   private attach(name: string, host: string, p: Policy) {
     if (p.ssl === 'off') return;
-    const g = this.groups.get(name) ?? { name, domains: [], ssl: p.ssl, renew: p.renew };
-    if (g.ssl !== p.ssl || g.renew !== p.renew) throw Error('Conflicting ssl or renew in ' + name);
+    const provider = p.dns_provider ? this.providers.get(p.dns_provider) : undefined;
+    if (p.challenge === 'dns-01') {
+      if (!provider || !['auto', 'letsencrypt'].includes(p.ssl))
+        throw Error(name + ': dns-01 requires a known dns_provider and ssl auto or letsencrypt');
+      if (host.replace(/^\*\./, '').length + '_acme-challenge.'.length > 253)
+        throw Error(name + ': DNS challenge name too long');
+    } else if (p.dns_provider || wildcard(host))
+      throw Error(name + ': dns_provider and wildcards require dns-01');
+    const g = this.groups.get(name) ?? {
+      name,
+      domains: [],
+      ssl: p.ssl,
+      renew: p.renew,
+      challenge: p.challenge,
+      provider,
+    };
+    if (g.ssl !== p.ssl || g.renew !== p.renew || g.challenge !== p.challenge || g.provider !== provider)
+      throw Error('Conflicting certificate settings in ' + name);
     if (!g.domains.includes(host)) g.domains.push(host);
     this.groups.set(name, g);
   }
@@ -121,6 +164,15 @@ export class Config {
     const member = choices[0];
     const name = over.group ?? member?.group ?? host;
     const p = { ...(member?.policy ?? this.defaults), ...over };
+    if (
+      !dns(host) &&
+      !(wildcard(host) && p.challenge === 'dns-01') &&
+      (!over.ssl || over.ssl === 'off')
+    ) {
+      p.ssl = 'off';
+      p.https = 'manual';
+      p.http = 'manual';
+    }
     if ((all.length && !member && !over.group) || p.serve === 'off') {
       p.ssl = 'off';
       p.http = 'manual';
@@ -128,7 +180,8 @@ export class Config {
     }
     this.seen.add(name + '/' + host);
     if (p.ssl !== 'off') {
-      if (!dns(host)) throw Error('Expected a literal DNS name: ' + host);
+      if (!dns(host) && !wildcard(host)) throw Error('Expected a literal DNS name: ' + host);
+      if (wildcard(host) && host === name) throw Error('Specify #@@ group for wildcard ' + host);
       if (this.declared.has(name) && !this.declared.get(name)!.includes(host))
         throw Error('Undeclared member ' + host + ' in ' + name);
       this.attach(name, host, p);

@@ -56,6 +56,7 @@ export async function start() {
   function status() {
     return [...current.values()].map(({ g, v }) => {
       const retry = scheduler.wait(g);
+      const dns = scheduler.dns.status(g.name);
       const ari = acmeEnabled(g) && g.renew === 'auto' ? scheduler.ari[g.name] : undefined;
       const due = scheduler.next(g, v);
       const left = expires(v) - Date.now();
@@ -63,14 +64,19 @@ export async function start() {
         group: g.name,
         domains: g.domains.join(', '),
         source: v.source,
+        challenge: acmeEnabled(g) ? g.challenge : undefined,
+        dns_provider: g.provider?.name,
+        ...dns,
         status:
           left <= 0
             ? 'expired'
-            : retry && acmeEnabled(g)
-              ? 'retrying'
-              : v.source === 'self-signed' && acmeEnabled(g)
-                ? 'pending'
-                : 'valid',
+            : dns?.next_check_at
+              ? 'waiting_dns'
+              : retry && acmeEnabled(g)
+                ? 'retrying'
+                : v.source === 'self-signed' && acmeEnabled(g)
+                  ? 'pending'
+                  : 'valid',
         days_left: Math.floor(left / 86400000),
         expires_at: iso(expires(v)),
         next_renewal_at: due === undefined ? null : due ? iso(due) : 'now',
@@ -142,6 +148,7 @@ export async function start() {
       active = confirmed;
       current = staged;
       batch.publish(() => saveGood(raw, confirmed));
+      scheduler.dns.advance(current);
       for (const { g, v } of staged.values()) activate(g, v, scheduler.next(g, v));
     } finally {
       batch.cleanup();
@@ -252,7 +259,10 @@ export async function start() {
         pending = snapshot;
         return;
       }
-      if (last === snapshot && Date.now() < next) return;
+      if (last === snapshot && Date.now() < next) {
+        if (scheduler.dns.advance(current)) await renew();
+        return;
+      }
       if (last !== snapshot) warnings.clear();
       last = snapshot;
       pending = '';
@@ -271,6 +281,7 @@ export async function start() {
       }
       await renew();
       for (const { g, v } of current.values()) {
+        if (scheduler.dns.get(g.name)) continue;
         const due = scheduler.next(g, v);
         if (due === undefined) continue;
         next = Math.min(next, Math.max(due, scheduler.wait(g)?.next_attempt ?? 0));

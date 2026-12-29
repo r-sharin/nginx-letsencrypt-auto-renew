@@ -31,7 +31,10 @@ const file = tar('-tzf', '-')
   .split(/\r?\n/)
   .find((x) => /(^|\/)pebble(-linux-amd64)?$/.test(x));
 if (!file) throw Error('Missing Pebble binary');
-const script = readFileSync(new URL('./acme.sh', import.meta.url), 'utf8');
+const read = (file) => readFileSync(new URL(file, import.meta.url), 'utf8');
+const script = process.argv.includes('--dns')
+  ? read('./dns.sh').replace('# MOCK', () => read('./dns-mock.mjs'))
+  : read('./acme.sh');
 const upgrade = process.argv.includes('--upgrade');
 const result = spawnSync(
   'docker',
@@ -43,7 +46,7 @@ const result = spawnSync(
     'none',
     '--volume',
     '/var/lib/nginx-auto-ssl',
-    ...(upgrade ? ['--env', 'UPGRADE_FROM=0.3.2'] : []),
+    ...(upgrade ? ['--env', 'UPGRADE_FROM=0.3.3'] : []),
     '--add-host',
     'one.test:127.0.0.1',
     '--add-host',
@@ -51,7 +54,7 @@ const result = spawnSync(
     '-i',
     '--entrypoint',
     'sh',
-    upgrade ? 'nginx-auto-ssl:upgrade' : 'nginx-auto-ssl:dev',
+    process.env.TEST_IMAGE || (upgrade ? 'nginx-auto-ssl:upgrade' : 'nginx-auto-ssl:dev'),
     '-c',
     'cat > /tmp/pebble && chmod +x /tmp/pebble && timeout 105 sh -ec "$1"',
     'test',

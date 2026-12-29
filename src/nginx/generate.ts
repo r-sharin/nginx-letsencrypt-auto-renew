@@ -1,4 +1,4 @@
-import { Config, dns, markers, type Group, type Policy } from '../config.js';
+import { Config, dns, wildcard, markers, type Group, type Policy } from '../config.js';
 import { named, literal, render, parseNginx, type Directive } from './parser.js';
 
 export const challengeRoot = '/run/nginx-auto-ssl/webroot';
@@ -11,12 +11,19 @@ const challenge = `location ^~ ${challengePrefix} {
   default_type text/plain;
   try_files $uri =404;
 }`;
-// Only literal DNS names can reach this generator. Never reflect a default
-// server's unmatched Host in Location, even for a shared SAN certificate.
+// Only reflect a host after matching exactly one DNS label under the wildcard.
+function redirectRule(host: string) {
+  if (!wildcard(host))
+    return 'if ($host = ' + host + ') { return 308 https://' + host + '$request_uri; }';
+  const suffix = host.slice(1).replaceAll('.', '[.]');
+  return (
+    'if ($host ~ "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?' +
+    suffix +
+    '$") { return 308 https://$host$request_uri; }'
+  );
+}
 function redirectLocation(hosts: string[]) {
-  const rules = hosts
-    .map((host) => `if ($host = ${host}) { return 308 https://${host}$request_uri; }`)
-    .join('\n');
+  const rules = hosts.map(redirectRule).join('\n');
   return `location / { ${rules} return 404; }`;
 }
 const httpPort = /^(.*:)?80$/;
@@ -61,14 +68,14 @@ function missingHttp(blocks: Block[], challenges: Set<string>) {
       const listeners = b.listens.filter(
         (l) => tls(l) && /(^|:)443$/.test(port(l)) && !port(l).startsWith('unix:'),
       );
-      if (redirect && !existing.has(host) && (!dns(host) || !listeners.length))
+      if (redirect && !existing.has(host) && ((!dns(host) && !wildcard(host)) || !listeners.length))
         throw Error('Redirect requires a literal name on port 443: ' + host);
       for (const l of listeners) {
         const addresses = [canonical(port(l).replace(/443$/, '80'))];
         if (addresses[0] === '[::]:80' && l.words.includes('ipv6only=off')) addresses.push('80');
         for (const address of addresses) {
           if (existing.get(host)?.has(family(address))) continue;
-          if (!dns(host)) throw Error('Expected literal name: ' + host);
+          if (!dns(host) && !wildcard(host)) throw Error('Expected DNS name: ' + host);
           const sockets = extra.get(host) ?? new Map<string, boolean>();
           sockets.set(address, redirect || !!sockets.get(address));
           extra.set(host, sockets);
@@ -121,11 +128,6 @@ export function plan(tree: Directive[], config: Config, warn: (s: string) => voi
       throw Error('Missing server_name for #@@ ssl');
     const policies = hosts.map((host) => {
       const over = { ...global, ...perName.get(host) };
-      if (!dns(host) && !over.ssl) {
-        over.ssl = 'off';
-        over.https = 'manual';
-        over.http = 'manual';
-      }
       if ((cert(body) || cert(http)) && !over.ssl) over.ssl = 'off';
       return config.resolve(host, over);
     });
@@ -133,7 +135,11 @@ export function plan(tree: Directive[], config: Config, warn: (s: string) => voi
   });
   config.finish();
   const encrypted = new Set(blocks.filter((b) => b.secure).flatMap((b) => b.hosts));
-  const challenges = new Set([...config.groups.values()].filter(acme).flatMap((g) => g.domains));
+  const challenges = new Set(
+    [...config.groups.values()]
+      .filter((g) => acme(g) && g.challenge === 'http-01')
+      .flatMap((g) => g.domains),
+  );
   const extra = missingHttp(blocks, challenges);
   const defaults = new Set(
     blocks
@@ -191,7 +197,10 @@ export function plan(tree: Directive[], config: Config, warn: (s: string) => voi
         snippets.push(render([{ words: ['server'], body }]));
         continue;
       }
-      if (parts.size > 1 && hosts.some((h) => !dns(h)))
+      if (
+        parts.size > 1 &&
+        hosts.some((h, i) => !dns(h) && !(wildcard(h) && policies[i].challenge === 'dns-01'))
+      )
         throw Error('Cannot split server with wildcard/regex and managed names');
       if (
         parts.size > 1 &&

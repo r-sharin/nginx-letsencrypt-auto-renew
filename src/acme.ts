@@ -11,7 +11,10 @@ import {
   type Scope,
 } from './acme-http.js';
 export { retryAfter } from './acme-http.js';
-import acme, { type Order } from 'acme-client';
+import acme, { type Order, type Authorization } from 'acme-client';
+import { DnsJobs } from './dns.js';
+import { credentials } from './provider.js';
+import type { Target } from './beget.js';
 import { AuthorityKeyIdentifierExtension, X509Certificate as ParsedCertificate } from '@peculiar/x509';
 import type { X509Certificate } from 'node:crypto';
 import { challengeRoot } from './nginx/generate.js';
@@ -124,7 +127,61 @@ export async function newOrder(
   return client.createOrder({ identifiers });
 }
 
-async function issue(g: Group, replaces?: string) {
+async function authorizeDns(
+  client: acme.Client,
+  g: Group,
+  order: Order,
+  auths: Authorization[],
+  jobs: DnsJobs,
+) {
+  const targets = new Map<string, Target>();
+  const challenges = [];
+  let expires = Date.parse(order.expires ?? '') || Infinity;
+  for (const auth of auths) {
+    if (auth.status === 'valid') continue;
+    const host = auth.identifier.value;
+    const domain = auth.wildcard ? '*.' + host : host;
+    const c = auth.challenges.find((x) => x.type === 'dns-01');
+    if (
+      auth.identifier.type !== 'dns' ||
+      !g.domains.includes(domain) ||
+      !c ||
+      !/^[-_A-Za-z0-9]+$/.test(c.token)
+    )
+      throw Error('Invalid DNS-01 authorization for ' + domain);
+    expires = Math.min(expires, Date.parse(auth.expires ?? '') || Infinity);
+    const fqdn = '_acme-challenge.' + host;
+    const target = targets.get(fqdn) ?? { fqdn, values: [], owned: [] };
+    const value = await client.getChallengeKeyAuthorization(c);
+    if (!target.values.includes(value)) target.values.push(value);
+    targets.set(fqdn, target);
+    challenges.push(c);
+  }
+  if (!targets.size) return true;
+  const job = jobs.get(g.name);
+  if (!job) {
+    jobs.begin(g, order.url, expires, [...targets.values()]);
+    return false;
+  }
+  if (
+    job.order !== order.url ||
+    [...targets.values()].some(
+      (t) =>
+        !job.targets.some(
+          (saved) => saved.fqdn === t.fqdn && t.values.every((value) => saved.values.includes(value)),
+        ),
+    )
+  )
+    throw Error('DNS-01 order changed');
+  for (const c of challenges) {
+    if (c.status === 'pending') await client.completeChallenge(c);
+    await poll(() => client.waitForValidStatus(c));
+  }
+  return true;
+}
+
+async function issue(g: Group, replaces: string | undefined, jobs: DnsJobs) {
+  if (g.provider) credentials(g.provider);
   const client = await account();
   const file = state + '/orders/' + g.name + '.json';
   let record = load<Pending | null>(file, null);
@@ -143,6 +200,7 @@ async function issue(g: Group, replaces?: string) {
       record = null;
   } else record = null;
   if (!record) {
+    if (g.provider && jobs.get(g.name)) throw Error('DNS-01 order expired or unavailable');
     const key = await acme.crypto.createPrivateEcdsaKey();
     const [, csr] = await acme.crypto.createCsr({ altNames: [...g.domains] }, key);
     const order = await newOrder(client, g, replaces);
@@ -151,28 +209,34 @@ async function issue(g: Group, replaces?: string) {
   }
   let { order } = record;
   if (order.status === 'pending') {
-    for (const auth of await client.getAuthorizations(order)) {
-      if (auth.status === 'valid') continue;
-      const c = auth.challenges.find((x) => x.type === 'http-01');
-      if (!c || !/^[-_A-Za-z0-9]+$/.test(c.token))
-        throw Error('Missing HTTP-01 for ' + auth.identifier.value);
-      const file = join(tokenDir, c.token);
-      atomic(file, await client.getChallengeKeyAuthorization(c), 0o644);
-      try {
-        if (c.status === 'pending') await client.completeChallenge(c);
-        await poll(() => client.waitForValidStatus(c));
-      } catch (e) {
-        if (e instanceof RateLimit) throw e;
-        throw Error(
-          'HTTP-01 ' + auth.identifier.value + ': ' + errorText(e) + ' (check DNS and port 80)',
-        );
-      } finally {
-        fs.rmSync(file, { force: true });
+    const auths = await client.getAuthorizations(order);
+    if (g.provider) {
+      if (!(await authorizeDns(client, g, order, auths, jobs))) return;
+    } else {
+      for (const auth of auths) {
+        if (auth.status === 'valid') continue;
+        const c = auth.challenges.find((x) => x.type === 'http-01');
+        if (!c || !/^[-_A-Za-z0-9]+$/.test(c.token))
+          throw Error('Missing HTTP-01 for ' + auth.identifier.value);
+        const file = join(tokenDir, c.token);
+        atomic(file, await client.getChallengeKeyAuthorization(c), 0o644);
+        try {
+          if (c.status === 'pending') await client.completeChallenge(c);
+          await poll(() => client.waitForValidStatus(c));
+        } catch (e) {
+          if (e instanceof RateLimit) throw e;
+          throw Error(
+            'HTTP-01 ' + auth.identifier.value + ': ' + errorText(e) + ' (check DNS and port 80)',
+          );
+        } finally {
+          fs.rmSync(file, { force: true });
+        }
       }
     }
     // The polling response body does not include the order's Location URL.
     order = { ...(await poll(() => client.waitForValidStatus(order))), url: order.url };
   }
+  jobs.cleanup(g.name);
   if (order.status === 'ready')
     order = await client.finalizeOrder(order, Buffer.from(record.csr, 'base64'));
   if (order.status === 'processing')
@@ -184,6 +248,7 @@ async function issue(g: Group, replaces?: string) {
   return v;
 }
 export class Scheduler {
+  readonly dns: DnsJobs;
   readonly retries: Record<string, Retry>;
   readonly ari: Record<string, Schedule>;
   private readonly retryPath: string;
@@ -193,6 +258,7 @@ export class Scheduler {
     private readonly placeOrder = issue,
   ) {
     this.retryPath = join(directory, 'retries.json');
+    this.dns = new DnsJobs(directory);
     this.ariPath = join(directory, 'ari.json');
     this.retries = Object.assign(Object.create(null), load(this.retryPath, {}));
     this.ari = Object.assign(Object.create(null), load(this.ariPath, {}));
@@ -307,15 +373,30 @@ export class Scheduler {
     if (!acmeEnabled(g)) return false;
     const previous = this.retries[g.name];
     const wait = this.wait(g);
+    const job = this.dns.get(g.name);
+    if (job?.phase === 'cleanup' && g.provider) {
+      if (force) throw Error(g.name + ': DNS cleanup pending');
+      return false;
+    }
+    const resume = job && job.phase !== 'cleanup';
+    if (resume) {
+      try {
+        if (!this.dns.result(g.name)) return false;
+      } catch (e) {
+        this.dns.cleanup(g.name);
+        if (wait?.not_before) throw e;
+        this.failed(g, e);
+      }
+    }
     if (wait?.not_before) {
       if (force) throw Error(g.name + ': ACME Retry-After until ' + iso(wait.not_before));
       return false;
     }
-    if (!force && previous?.next_attempt > Date.now()) return false;
+    if (!resume && !force && previous?.next_attempt > Date.now()) return false;
     const v = latest(g, 'letsencrypt');
     if (v && covers(v, g)) await this.refresh(g, v);
     const due = this.next(g, active, Date.now(), v);
-    if (!force && (due === undefined || due > Date.now())) return false;
+    if (!resume && !force && (due === undefined || due > Date.now())) return false;
     try {
       const schedule = this.ari[g.name];
       const environment = this.placeOrder === issue ? mode : 'test';
@@ -327,26 +408,32 @@ export class Scheduler {
           g.domains.some((host) => v.cert.checkHost(host, { subject: 'never' }))
           ? schedule.identifier
           : undefined,
+        this.dns,
       );
+      if (!fresh) return false;
       delete this.retries[g.name];
       save(this.retryPath, this.retries);
       await this.refresh(g, fresh);
       console.log(g.name + ': issued, expires ' + iso(expires(fresh)));
       return true;
     } catch (e) {
-      const attempts = (previous?.attempts ?? 0) + 1;
-      const delay = [60, 600, 6000, 86400][Math.min(3, attempts - 1)] * 1000;
-      const rateLimit = e instanceof RateLimit || e instanceof AlreadyReplaced ? e.until : 0;
-      const next_attempt = Math.max(Date.now() + delay, rateLimit);
-      this.retries[g.name] = {
-        attempts,
-        next_attempt,
-        last_error: errorText(e),
-        not_before: rateLimit,
-        limit: e instanceof RateLimit ? e.scope(g) : undefined,
-      };
-      save(this.retryPath, this.retries);
-      throw Error(g.name + ': ' + errorText(e) + ', retry ' + iso(next_attempt));
+      this.dns.cleanup(g.name);
+      this.failed(g, e);
     }
+  }
+  private failed(g: Group, e: unknown): never {
+    const attempts = (this.retries[g.name]?.attempts ?? 0) + 1;
+    const delay = [60, 600, 6000, 86400][Math.min(3, attempts - 1)] * 1000;
+    const rateLimit = e instanceof RateLimit || e instanceof AlreadyReplaced ? e.until : 0;
+    const next_attempt = Math.max(Date.now() + delay, rateLimit);
+    this.retries[g.name] = {
+      attempts,
+      next_attempt,
+      last_error: errorText(e),
+      not_before: rateLimit,
+      limit: e instanceof RateLimit ? e.scope(g) : undefined,
+    };
+    save(this.retryPath, this.retries);
+    throw Error(g.name + ': ' + errorText(e) + ', retry ' + iso(next_attempt));
   }
 }

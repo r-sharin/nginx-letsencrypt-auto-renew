@@ -1,0 +1,9 @@
+services:
+  nginx:
+    ports: !override
+      - "443:443"
+    secrets:
+      - beget_password
+secrets:
+  beget_password:
+    file: ./secrets/beget_password

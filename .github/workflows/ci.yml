@@ -46,6 +46,8 @@ jobs:
       - if: runner.arch == 'X64'
         run: node tests/pebble.mjs
       - if: runner.arch == 'X64'
+        run: node tests/pebble.mjs --dns
+      - if: runner.arch == 'X64'
         run: |
           docker build -f tests/upgrade.Dockerfile -t nginx-auto-ssl:upgrade .
           node tests/pebble.mjs --upgrade

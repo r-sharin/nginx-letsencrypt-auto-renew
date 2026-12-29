@@ -12,6 +12,9 @@ services:
       ACME_AGREE_TOS: ${ACME_AGREE_TOS:-false}
       ACME_STAGING: ${ACME_STAGING:-true}
       ACME_DIRECTORY_URL: ${ACME_DIRECTORY_URL:-}
+      BEGET_LOGIN: ${BEGET_LOGIN:-}
+      BEGET_PASSWORD: ${BEGET_PASSWORD:-}
+      BEGET_PASSWORD_FILE: ${BEGET_PASSWORD_FILE:-}
     volumes:
       - ${CONFIG_DIR:-./examples/minimal}:/config:ro
       - ./certificates:/certificates:ro

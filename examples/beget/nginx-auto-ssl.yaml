@@ -1,0 +1,15 @@
+dns_providers:
+  beget:
+    login: ${BEGET_LOGIN}
+    password_file: /run/secrets/beget_password
+    propagation_timeout: 2h
+    propagation_interval: 30s
+
+groups:
+  example.com:
+    ssl: letsencrypt
+    challenge: dns-01
+    dns_provider: beget
+    domains:
+      - example.com
+      - "*.example.com"
