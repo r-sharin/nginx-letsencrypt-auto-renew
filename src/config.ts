@@ -41,7 +41,10 @@ export function settings(input: unknown, at: string, extra: string[] = []): Over
     if (extra.includes(k)) continue;
     if (typeof v !== 'string') throw Error(at + ': expected string for ' + k);
     if (k === 'renew') {
-      if (v !== 'auto' && (!/^\d{1,2}(?:\.\d+)?%$/.test(v) || parseFloat(v) <= 0))
+      if (
+        v !== 'auto' &&
+        (!/^\d{1,2}(?:\.\d+)?%$/.test(v) || parseFloat(v) <= 0 || parseFloat(v) >= 100)
+      )
         throw Error(at + ': expected auto or a percentage between 0 and 100');
     } else if (!Object.hasOwn(choices, k) || !choices[k as keyof typeof choices].includes(v))
       throw Error(at + ': invalid setting ' + k + ' ' + v);

@@ -2,15 +2,15 @@
 
 Один контейнер с NGINX и менеджером сертификатов на TypeScript. NGINX обслуживает трафик. Менеджер читает конфигурацию, импортирует сертификаты, выполняет заказы ACME HTTP-01 и обновляет рабочие файлы без редактирования оригиналов.
 
-## Образ v0.3.1
+## Образ v0.3.2
 
 После публикации в GitHub Container Registry образ для Linux AMD64 и ARM64 можно проверить без запуска сервера.
 
 ```sh
-docker run --rm ghcr.io/r-sharin/nginx-auto-ssl:0.3.1 --version
+docker run --rm ghcr.io/r-sharin/nginx-auto-ssl:0.3.2 --version
 ```
 
-Ожидаемый вывод — `nginx-auto-ssl 0.3.1`. Для запуска готового образа в [compose.yaml](compose.yaml) удалите строку `build: .`, укажите `image: ghcr.io/r-sharin/nginx-auto-ssl:0.3.1` и используйте `docker compose up -d`. [Что входит в выпуск](CHANGELOG.md#v031).
+Ожидаемый вывод — `nginx-auto-ssl 0.3.2`. Для запуска готового образа в [compose.yaml](compose.yaml) удалите строку `build: .`, укажите `image: ghcr.io/r-sharin/nginx-auto-ssl:0.3.2` и используйте `docker compose up -d`. [Что входит в выпуск](CHANGELOG.md#v032).
 
 ## Быстрый старт из исходников
 
@@ -88,15 +88,23 @@ npm ci --ignore-scripts
 npm test
 docker build -t nginx-auto-ssl:dev .
 docker run --rm -i --network none --entrypoint sh nginx-auto-ssl:dev < tests/smoke.sh
+docker run --rm -i --network none --entrypoint sh nginx-auto-ssl:dev < tests/reload.sh
 node tests/pebble.mjs
 ```
 
-В PowerShell для smoke-теста используйте `Get-Content -Raw tests/smoke.sh | docker run --rm -i --network none --entrypoint sh nginx-auto-ssl:dev` с файлами LF. Тест ACME загружает официальный Pebble для Linux AMD64, проверяет SHA-256, запускает его и NGINX в одном контейнере без внешней сети. Он проверяет SAN, ARI, перезапуск, ручное и плановое продление. Публичный CA не используется.
+В PowerShell передавайте скрипты в контейнер без преобразования переводов строк.
+
+```powershell
+cmd.exe /d /c "docker run --rm -i --network none --entrypoint sh nginx-auto-ssl:dev < tests\smoke.sh"
+cmd.exe /d /c "docker run --rm -i --network none --entrypoint sh nginx-auto-ssl:dev < tests\reload.sh"
+```
+
+`tests/reload.sh` проверяет обновление цепочки, ротацию ручных PEM, восстановление после отклонённого изменения SAN и ошибку reload при занятом порте. Тест ACME загружает официальный Pebble для Linux AMD64, проверяет SHA-256, запускает его и NGINX в одном контейнере без внешней сети. Он проверяет SAN, ARI, повторное применение выданного сертификата после сбоя, ручное и плановое продление. Публичный CA не используется.
 
 ## Публикация в GHCR
 
-После `npm test` выполните `npm run check:release -- v0.3.1`. Проверка сверяет тег с версией приложения, lock-файлом, собранной CLI и заголовком в [истории выпусков](CHANGELOG.md).
+После `npm test` выполните `npm run check:release -- v0.3.2`. Проверка сверяет тег с версией приложения, lock-файлом, собранной CLI и заголовком в [истории выпусков](CHANGELOG.md).
 
-[GitHub Actions](.github/workflows/ci.yml) публикует образ только при отправке тега `v0.3.1` для этой версии. Обе архитектуры должны пройти тесты, включая проверку версии внутри контейнера. На AMD64 дополнительно запускается Pebble. Обычный push ветки и ручной запуск workflow выполняют только проверки.
+[GitHub Actions](.github/workflows/ci.yml) публикует образ только при отправке тега `v0.3.2` для этой версии. Обе архитектуры должны пройти тесты, включая проверку версии внутри контейнера. На AMD64 дополнительно запускается Pebble. Обычный push ветки и ручной запуск workflow выполняют только проверки.
 
-Для публикации используется `GITHUB_TOKEN` с правом `packages: write`. Образ получает теги `0.3.1`, `v0.3.1` и `latest`. После первой публикации проверьте видимость пакета в GitHub Packages и состав образа командой `docker buildx imagetools inspect ghcr.io/r-sharin/nginx-auto-ssl:0.3.1`.
+Для публикации используется `GITHUB_TOKEN` с правом `packages: write`. Образ получает теги `0.3.2`, `v0.3.2` и `latest`. После первой публикации проверьте видимость пакета в GitHub Packages и состав образа командой `docker buildx imagetools inspect ghcr.io/r-sharin/nginx-auto-ssl:0.3.2`.

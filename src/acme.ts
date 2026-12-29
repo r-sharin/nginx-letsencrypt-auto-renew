@@ -14,7 +14,7 @@ import {
   state,
   data,
   latest,
-  install,
+  storeOrder,
   expires,
   covers,
   renewAt,
@@ -139,7 +139,7 @@ async function issue(g: Group, replaces?: string) {
   if (order.status === 'ready')
     order = await client.finalizeOrder(order, Buffer.from(record.csr, 'base64'));
   const chain = await client.getCertificate(order);
-  const v = install(g, 'letsencrypt', { chain, key: record.key });
+  const v = storeOrder(g, { chain, key: record.key });
   fs.unlinkSync(file);
   return v;
 }
@@ -158,12 +158,13 @@ export class Scheduler {
     this.ari = Object.assign(Object.create(null), load(this.ariPath, {}));
   }
   next(g: Group, current: Version, now = Date.now(), stored?: Version) {
-    if (!acmeEnabled(g)) return g.ssl === 'self-signed' ? renewAt(current.cert, g.renew) : undefined;
+    if (!acmeEnabled(g))
+      return g.ssl === 'self-signed' ? renewAt(current.cert, g.renew, current.createdAt) : undefined;
     const le = stored ?? (current.source === 'letsencrypt' ? current : latest(g, 'letsencrypt'));
     const prepared = le && covers(le, g) && expires(le) > now;
     const v = prepared && le ? le : current;
     if (v.source === 'self-signed') return 0;
-    let at = renewAt(v.cert, g.renew);
+    let at = renewAt(v.cert, g.renew, v.createdAt);
     // Avoid obtaining months of unused replacement certificates for a long-lived external one.
     if (current.source === 'external') {
       const deadline = Math.min(

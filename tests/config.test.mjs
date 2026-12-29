@@ -80,6 +80,7 @@ test('reject malformed settings, group paths and broken syntax', () => {
   for (const y of [
     'groups: {../bad: {}}',
     'defaults: {renew: 101%}',
+    'defaults: {renew: 99.9999999999999999%}',
     'groups: {bad: {}}',
     'defaults: {foo: bar}',
   ])

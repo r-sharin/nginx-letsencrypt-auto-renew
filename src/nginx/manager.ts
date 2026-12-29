@@ -3,10 +3,11 @@ import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { request } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { dirname } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { Config } from '../config.js';
-import { runtime, root, atomic, digest, read, errorText } from '../storage.js';
+import { runtime, root, atomic, digest, read, errorText, type Pin } from '../storage.js';
 import { modules } from '../modules.js';
-import { readTree, type Directive } from './parser.js';
+import { readTree, tlsFiles, type Directive } from './parser.js';
 import { plan } from './generate.js';
 
 const work = runtime + '/nginx.conf';
@@ -19,8 +20,13 @@ const sources = [
   '/etc/nginx/nginx.conf',
 ];
 const tracks = new Set<string>();
+let activeTls = new Set<string>();
 export function signature() {
   const list = new Set([...sources, ...tracks].flatMap((p) => globSync(p)));
+  for (const path of activeTls) list.add(path);
+  return fileSignature(list);
+}
+function fileSignature(list: Set<string>) {
   return digest(
     [...list]
       .sort()
@@ -35,9 +41,10 @@ export function signature() {
       .join('\n'),
   );
 }
-interface Snapshot {
+export interface Snapshot {
   tree: Directive[];
   yaml: string;
+  certificates?: Record<string, Pin>;
 }
 export function compile() {
   modules(false);
@@ -61,6 +68,7 @@ export function compile() {
     for (const path of globSync('/config/modules.d/*.conf').sort().reverse())
       if (!tracks.has(path)) tree.unshift(...readTree(path, prefix, tracks));
   }
+  for (const path of tlsFiles(tree)) tracks.add(path);
   return { tree, yaml: existsSync(yaml) ? read(yaml) : '' };
 }
 export function prepare(snapshot: Snapshot, warn: (s: string) => void) {
@@ -70,6 +78,14 @@ export function prepare(snapshot: Snapshot, warn: (s: string) => void) {
 }
 export function lastGood(): Snapshot {
   return JSON.parse(read(backup + 'sources.json'));
+}
+export function saveGood(raw: string, snapshot: Snapshot) {
+  for (const [file, value] of [
+    ['nginx.conf', raw],
+    ['sources.json', JSON.stringify(snapshot)],
+  ]) {
+    if (!existsSync(backup + file) || read(backup + file) !== value) atomic(backup + file, value);
+  }
 }
 
 async function generation() {
@@ -90,6 +106,7 @@ export class Nginx {
   child?: ChildProcess;
   private current = '';
   private currentId = '';
+  private currentHash = '';
   stopping = false;
   constructor(private died: () => void) {}
   private args(file: string) {
@@ -109,20 +126,20 @@ export class Nginx {
     for (let i = 0; i < 60; i++) {
       await delay(50);
       if (!this.child || this.stopping) return false;
-      if (!id || (await generation()) === id) return true;
+      if ((await generation()) === id) return true;
     }
     return false;
   }
   async apply(raw: string, snapshot: Snapshot, testOnly = false, forceReload = false) {
-    const sources = JSON.stringify(snapshot);
-    const hash = digest(raw);
-    if (!testOnly && !forceReload && hash === this.currentId && this.child) {
-      if (!existsSync(backup + 'sources.json') || read(backup + 'sources.json') !== sources)
-        atomic(backup + 'sources.json', sources);
-      return;
-    }
-    const marker = `server { listen unix:${probe}; access_log off; location / { return 200 "${hash}"; } }\n`;
-    const content = raw.replace(/^http \{\n/m, (match) => match + marker);
+    const files = tlsFiles(snapshot.tree);
+    const hash = digest(raw + fileSignature(files));
+    if (!testOnly && !forceReload && hash === this.currentHash && this.child) return;
+    // Even an explicit reload of identical input must be confirmed by new workers.
+    const id = randomUUID();
+    const marker = `server { listen unix:${probe}; access_log off; location / { return 200 "${id}"; } }\n`;
+    const content = snapshot.tree.some((node) => node.words[0] === 'http')
+      ? raw.replace(/^http \{\n/m, (match) => match + marker)
+      : raw + 'http {\n' + marker + '}\n';
     this.test(content);
     if (testOnly) return;
     const previous = this.current;
@@ -135,7 +152,7 @@ export class Nginx {
         if (!this.stopping) this.died();
       });
     } else this.child.kill('SIGHUP');
-    if (!(await this.confirm(raw === content ? '' : hash))) {
+    if (!(await this.confirm(id))) {
       if (previous) {
         atomic(work, previous);
         this.child?.kill('SIGHUP');
@@ -143,16 +160,12 @@ export class Nginx {
       throw Error('NGINX did not activate candidate');
     }
     this.current = content;
-    this.currentId = hash;
-    atomic(backup + 'nginx.conf', raw);
-    atomic(backup + 'sources.json', sources);
+    this.currentId = id;
+    this.currentHash = hash;
+    activeTls = files;
   }
   async healthy() {
-    return (
-      !!this.child &&
-      !this.stopping &&
-      (!this.current.includes(probe) || (await generation()) === this.currentId)
-    );
+    return !!this.child && !this.stopping && !!this.currentId && (await generation()) === this.currentId;
   }
   async stop() {
     this.stopping = true;

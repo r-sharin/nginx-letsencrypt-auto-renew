@@ -7,7 +7,8 @@ import {
   choose,
   activate,
   expires,
-  importExternal,
+  Candidates,
+  pin,
   runtime,
   mode,
   state,
@@ -18,7 +19,15 @@ import {
   socketPath,
   type Version,
 } from './storage.js';
-import { compile, signature, Nginx, lastGood, prepare } from './nginx/manager.js';
+import {
+  compile,
+  signature,
+  Nginx,
+  lastGood,
+  prepare,
+  saveGood,
+  type Snapshot,
+} from './nginx/manager.js';
 import type { Group } from './config.js';
 
 export async function start() {
@@ -69,15 +78,32 @@ export async function start() {
       };
     });
   }
-  let active: ReturnType<typeof compile> | undefined;
-  async function reconcile(testOnly = false, snapshot = compile(), forceReload = false) {
-    const preview = testOnly ? fs.mkdtempSync(runtime + '/preview-') : undefined;
+  let active: Snapshot | undefined;
+  async function reconcile(
+    snapshot: Snapshot = compile(),
+    options: {
+      testOnly?: boolean;
+      forceReload?: boolean;
+      manualImport?: { name: string; force: boolean };
+      restore?: boolean;
+    } = {},
+  ) {
+    const { testOnly, forceReload, manualImport, restore } = options;
+    const batch = new Candidates(testOnly ? fs.mkdtempSync(runtime + '/preview-') : undefined);
     try {
       const { config, render } = prepare(snapshot, warn);
+      if (manualImport && !config.groups.has(manualImport.name))
+        throw Error('Specify an existing group');
       const staged = new Map<string, { g: Group; v: Version }>();
       let firstOrders = 0;
       for (const g of config.groups.values()) {
-        const v = choose(g, warn, preview);
+        const saved =
+          restore && snapshot.certificates && Object.hasOwn(snapshot.certificates, g.name)
+            ? snapshot.certificates[g.name]
+            : undefined;
+        const v = saved
+          ? batch.restore(g, saved)
+          : choose(g, warn, batch, manualImport?.name === g.name ? manualImport.force : undefined);
         staged.set(g.name, { g, v });
         if (expires(v) <= Date.now()) warn(g.name + ': expired certificate');
         else if (v.source === 'self-signed' && acmeEnabled(g)) {
@@ -106,11 +132,14 @@ export async function start() {
       });
       await web.apply(raw, snapshot, testOnly, forceReload);
       if (testOnly) return;
-      active = snapshot;
+      const certificates = Object.fromEntries([...staged].map(([name, { v }]) => [name, pin(v)]));
+      const confirmed = { ...snapshot, certificates };
+      active = confirmed;
       current = staged;
+      batch.publish(() => saveGood(raw, confirmed));
       for (const { g, v } of staged.values()) activate(g, v, scheduler.next(g, v));
     } finally {
-      if (preview) fs.rmSync(preview, { recursive: true, force: true });
+      batch.cleanup();
     }
   }
   async function renew(name?: string, force = false, manual = false) {
@@ -124,7 +153,7 @@ export async function start() {
         continue;
       }
       try {
-        if (await scheduler.run(g, v, force)) await reconcile(false, active);
+        if (await scheduler.run(g, v, force)) await reconcile(active);
       } catch (e) {
         failures.push(errorText(e));
         console.error(errorText(e));
@@ -151,16 +180,14 @@ export async function start() {
     const [name, ...others] = params.filter((p) => p !== '--force');
     if (others.length || name?.startsWith('-')) throw Error('Invalid arguments');
     return serial(async () => {
-      if (cmd === 'test') await reconcile(true);
+      if (cmd === 'test') await reconcile(compile(), { testOnly: true });
       else if (cmd === 'reload') {
         warnings.clear();
-        await reconcile(false, compile(), true);
+        await reconcile(compile(), { forceReload: true });
         void serial(() => renew()).catch(console.error);
       } else if (cmd === 'import') {
-        const entry = current.get(name);
-        if (!entry) throw Error('Specify an existing group');
-        importExternal(entry.g, force);
-        await reconcile();
+        if (!current.has(name)) throw Error('Specify an existing group');
+        await reconcile(compile(), { manualImport: { name, force } });
       } else if (cmd === 'renew') await renew(name, force, true);
       else throw Error('Unknown command');
       return 'OK';
@@ -197,9 +224,10 @@ export async function start() {
   } catch (e) {
     console.error('Configuration rejected: ' + errorText(e));
     try {
-      await reconcile(false, lastGood());
+      await reconcile(lastGood(), { restore: true });
       console.warn('Restored last known good configuration');
-    } catch {
+    } catch (fallback) {
+      console.error('Restore failed: ' + errorText(fallback));
       await stop(1);
       return;
     }
@@ -228,7 +256,13 @@ export async function start() {
         await reconcile();
       } catch (e) {
         warn('Update rejected: ' + errorText(e));
-        if (active) await reconcile(false, active);
+        if (active) {
+          try {
+            await reconcile(active);
+          } catch (fallback) {
+            warn('Active configuration update failed: ' + errorText(fallback));
+          }
+        }
       }
       await renew();
       for (const { g, v } of current.values()) {

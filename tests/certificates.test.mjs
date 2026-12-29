@@ -90,6 +90,18 @@ test('SAN removal triggers replacement, order of names is irrelevant', () => {
     renewAt(le.cert, 'auto'),
   );
 });
+test('percentage renewals use a stable safety interval after a backdated issuance', () => {
+  const policy = { ...g, renew: '99.99%' };
+  const fresh = { ...le, createdAt: now };
+  assert.ok(renewAt(le.cert, policy.renew) < now);
+  const scheduler = new Scheduler(tempState);
+  assert.equal(scheduler.next(policy, fresh, now), now + hour);
+  assert.equal(new Scheduler(tempState).next(policy, fresh, now + hour), now + hour);
+  assert.equal(scheduler.next({ ...policy, domains: ['one.test'] }, fresh, now), 0);
+  assert.equal(scheduler.next({ ...g, renew: '20%' }, fresh, now), renewAt(le.cert, '20%'));
+  const short = { validFromDate: new Date(now - hour), validToDate: new Date(now + 120000) };
+  assert.equal(renewAt(short, policy.renew, now), now + 12000);
+});
 test('avoid ordering a new replacement while the next certificate is already available', () => {
   const scheduler = new Scheduler(tempState);
   assert.equal(scheduler.next(g, external, now, le), renewAt(le.cert, 'auto'));

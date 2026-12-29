@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Config } from '../dist/config.js';
-import { parseNginx, readTree, render } from '../dist/nginx/parser.js';
+import { parseNginx, readTree, render, tlsFiles } from '../dist/nginx/parser.js';
 import { plan } from '../dist/nginx/generate.js';
 
 test('include glob, variables and cycle detection', () => {
@@ -25,6 +25,18 @@ test('include glob, variables and cycle detection', () => {
 function server(body, names = 'one.test') {
   return parseNginx('http {server {server_name ' + names + '; ' + body + ' }}');
 }
+test('manual PEM dependencies include static paths and omit dynamic and inline keys', () => {
+  const tree = parseNginx(`http {
+    ssl_trusted_certificate "/keys/issuer.pem";
+    server {
+      ssl_certificate /keys/site.pem;
+      ssl_certificate_key /keys/site.key;
+      ssl_certificate /keys/$host.crt;
+      ssl_certificate_key data:$key;
+    }
+  }`);
+  assert.deepEqual([...tlsFiles(tree)], ['/keys/issuer.pem', '/keys/site.pem', '/keys/site.key']);
+});
 test('overlapping groups with explicit selection', () => {
   const config = new Config(
     'defaults: {ssl: self-signed}\ngroups: {first: {domains: [one.test]}, second: {domains: [one.test, two.test]}}',

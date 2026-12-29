@@ -17,6 +17,12 @@ server {
  server_name one.test two.test;
  location / {return 200 "ACME OK";}
 }
+server {
+ listen 8443 ssl;
+ server_name manual.test;
+ ssl_certificate /tmp/tls.crt;
+ ssl_certificate_key /tmp/tls.key;
+}
 EOF
 cat >/config/nginx-auto-ssl.yaml <<'EOF'
 groups:
@@ -29,7 +35,12 @@ EOF
 start() {
  nginx-auto-ssl start > /tmp/server.log 2>&1 &
  app=$!
- sleep 1
+  for i in $(seq 1 20); do
+    if nginx-auto-ssl health >/dev/null 2>&1; then return; fi
+    kill -0 "$app"
+    sleep 1
+  done
+  exit 1
 }
 stop() { kill -QUIT "$app"; wait "$app"; }
 serial() {
@@ -50,17 +61,37 @@ stop
 start
 test "$first" = "$(serial one.test)"
 test "$(grep -c 'Issued certificate serial' ca.log)" = 1
+# Reject the reload after issuance. Restart must reuse the pending order result.
+le=$(echo /var/lib/nginx-auto-ssl/_environments/custom-*/_groups/web/letsencrypt)
+previous=$(readlink "$le/current")
+mv tls.key saved.key
+if nginx-auto-ssl renew web --force; then exit 1; fi
+test "$(serial one.test)" = "$first"
+test "$(readlink "$le/current")" = "$previous"
+pending=$(readlink "$le/pending")
+test "$pending" != "$previous"
+stop
+mv saved.key tls.key
+start
+test "$(readlink "$le/current")" = "$pending"
+test ! -L "$le/pending"
+test "$(grep -c 'Issued certificate serial' ca.log)" = 2
+restored=$(serial one.test)
+test "$first" != "$restored"
 nginx-auto-ssl renew web --force
 second=$(serial one.test)
-test "$first" != "$second"
-sed -i '/ssl: letsencrypt/a\    renew: 90%' /config/nginx-auto-ssl.yaml
+test "$restored" != "$second"
+sed -i '/ssl: letsencrypt/a\    renew: 99.99%' /config/nginx-auto-ssl.yaml
+nginx-auto-ssl reload
+sleep 3
+test "$(serial one.test)" = "$second"
 for i in $(seq 1 32); do
  if [ "$(serial one.test)" != "$second" ]; then break; fi
  sleep 1
 done
 test "$(serial one.test)" != "$second"
 test "$(serial one.test)" = "$(serial two.test)"
-sed -i 's/one.test, two.test/one.test/;s/renew: 90%/renew: 10%/' /config/nginx-auto-ssl.yaml
+sed -i 's/one.test, two.test/one.test/;s/renew: 99.99%/renew: 10%/' /config/nginx-auto-ssl.yaml
 sed -i 's/one.test two.test/one.test/' /config/conf.d/site.conf
 nginx-auto-ssl reload
 for i in $(seq 1 16); do

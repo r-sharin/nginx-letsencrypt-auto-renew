@@ -89,6 +89,33 @@ export function render(nodes: Directive[]): string {
     )
     .join('');
 }
+const tlsPaths = new Set([
+  'ssl_certificate',
+  'ssl_certificate_key',
+  'ssl_trusted_certificate',
+  'ssl_client_certificate',
+  'ssl_dhparam',
+  'ssl_password_file',
+  'ssl_crl',
+  'proxy_ssl_certificate',
+  'proxy_ssl_certificate_key',
+  'proxy_ssl_trusted_certificate',
+  'proxy_ssl_crl',
+  'proxy_ssl_password_file',
+]);
+function tlsPath(node: Directive) {
+  if (!tlsPaths.has(node.words[0]) || node.words.length !== 2) return;
+  const value = literal(node.words[1]);
+  if (value && !value.includes('$') && !/^[a-z]+:/i.test(value)) return value;
+}
+export function tlsFiles(tree: Directive[], files = new Set<string>()) {
+  for (const node of tree) {
+    const file = tlsPath(node);
+    if (file) files.add(file);
+    if (node.body) tlsFiles(node.body, files);
+  }
+  return files;
+}
 export function readTree(file: string, prefix: string, tracks = new Set<string>()) {
   const read = (path: string, chain: string[]): Directive[] => {
     if (chain.includes(path) || chain.length > 32) throw Error('Recursive include: ' + path);
@@ -96,21 +123,8 @@ export function readTree(file: string, prefix: string, tracks = new Set<string>(
     const expand = (nodes: Directive[]): Directive[] =>
       nodes.flatMap((node) => {
         if (node.words[0] !== 'include' || node.words.length !== 2) {
-          if (
-            [
-              'ssl_certificate',
-              'ssl_certificate_key',
-              'ssl_trusted_certificate',
-              'ssl_client_certificate',
-              'ssl_dhparam',
-              'ssl_password_file',
-            ].includes(node.words[0]) &&
-            node.words.length === 2
-          ) {
-            const value = literal(node.words[1]);
-            if (!value.startsWith('/') && !value.includes('$') && !value.includes(':'))
-              node.words[1] = '"' + resolve(prefix, value) + '"';
-          }
+          const value = tlsPath(node);
+          if (value && !value.startsWith('/')) node.words[1] = '"' + resolve(prefix, value) + '"';
           if (node.body) node.body = expand(node.body);
           return [node];
         }
