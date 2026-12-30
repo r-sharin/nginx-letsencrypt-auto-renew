@@ -133,9 +133,23 @@ export class DnsJobs {
         progress.ready = results.every(Boolean);
         j.next = Date.now() + j.provider.interval;
       } else {
+        let cleanupError: string | undefined;
         for (const target of j.targets) {
           if (j.phase !== phase || (phase === 'publish' && Date.now() >= j.deadline)) return;
-          await update(j.provider, target, phase === 'cleanup', () => {
+          if (phase === 'cleanup') {
+            if (!target.owned.length) continue;
+            try {
+              await update(j.provider, target, true, () => {});
+            } catch (e) {
+              // One unavailable zone must not block cleanup of other names in the order.
+              cleanupError ??= errorText(e);
+              continue;
+            }
+            target.owned = [];
+            this.save(j);
+            continue;
+          }
+          await update(j.provider, target, false, () => {
             if (j.phase !== 'publish' || Date.now() >= j.deadline)
               throw Error('DNS-01 publication cancelled');
             this.save(j);
@@ -143,6 +157,7 @@ export class DnsJobs {
         }
         if (j.phase !== phase) return;
         if (phase === 'cleanup') {
+          if (cleanupError !== undefined) throw Error(cleanupError);
           unlinkSync(this.file(j));
           this.jobs.delete(j.group);
           this.progress.delete(j);

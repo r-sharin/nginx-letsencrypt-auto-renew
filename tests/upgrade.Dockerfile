@@ -1,4 +1,4 @@
-ARG PREVIOUS_IMAGE=ghcr.io/r-sharin/nginx-auto-ssl:0.3.3@sha256:362160104cc7206070ffd1e64abac4854628892b5a53ef8933cb05aff85f4a1d
+ARG PREVIOUS_IMAGE=ghcr.io/r-sharin/nginx-auto-ssl:0.4.0@sha256:7cc25e4942bd4283dfe78f0f41bd6079d83d53cb28ca96b9e1a5214903eee1e5
 ARG TEST_IMAGE=nginx-auto-ssl:dev
 FROM ${PREVIOUS_IMAGE} AS previous
 FROM ${TEST_IMAGE}

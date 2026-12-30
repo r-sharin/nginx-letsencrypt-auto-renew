@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 
 // Keep references in the configuration and the cleanup journal, never resolved secrets.
@@ -71,11 +72,18 @@ export function credentials(p: Provider) {
   let passwd = defaults ? process.env.BEGET_PASSWORD : p.password && resolve(p.password);
   if (file) {
     if (passwd) throw Error(p.name + ': specify only one password source');
+    let bytes: Buffer;
     try {
-      passwd = readFileSync(file, 'utf8').replace(/\r?\n$/, '');
+      bytes = readFileSync(file);
     } catch {
       throw Error(p.name + ': cannot read Beget password file');
     }
+    passwd = bytes
+      .toString('utf8')
+      .replace(/^\uFEFF/, '')
+      .replace(/\r?\n$/, '');
+    if (!isUtf8(bytes) || /[\r\n\0]/.test(passwd))
+      throw Error(p.name + ': expected a single UTF-8 line in Beget password file');
   }
   if (!login || !passwd) throw Error(p.name + ': missing Beget login or API password');
   return { login, passwd };

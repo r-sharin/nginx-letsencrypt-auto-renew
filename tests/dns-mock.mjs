@@ -6,11 +6,12 @@ import assert from 'node:assert/strict';
 
 const fqdn = '_acme-challenge.example.test';
 const file = '/tmp/zone.json';
+const created = '/tmp/created';
 const current = () => JSON.parse(readFileSync(file, 'utf8'));
 const original = {
-  A: [{ value: '192.0.2.1', priority: '10' }],
-  MX: [],
-  TXT: [{ value: 'keep-me', priority: 10 }],
+  A: [{ value: '192.0.2.1', priority: 10, ttl: 300 }],
+  MX: [{ value: 'mail.example.test.', priority: 20, ttl: 300 }],
+  TXT: [{ value: 'keep-me', priority: 10, ttl: 300 }],
 };
 
 if (process.argv[1] === '/tmp/mock.mjs') {
@@ -76,14 +77,52 @@ if (process.argv[1] === '/tmp/mock.mjs') {
     assert.equal(body.get('login'), 'tester');
     assert.equal(body.get('passwd'), 'private-api-value');
     const input = JSON.parse(body.get('input_data'));
-    assert.equal(input.fqdn, fqdn);
     let result;
-    if (url === 'https://api.beget.com/api/dns/getData') {
-      result = { fqdn, is_beget_dns: 1, is_under_control: 1, set_type: 1, records: current() };
+    if (url === 'https://api.beget.com/api/domain/getSubdomainList') {
+      result = existsSync(created) ? [{ fqdn, id: 42, domain_id: 11 }] : [];
+    } else if (url === 'https://api.beget.com/api/domain/getList') {
+      result = [{ id: 11, fqdn: 'example.test' }];
+    } else if (url === 'https://api.beget.com/api/domain/addSubdomainVirtual') {
+      assert.deepEqual(input, { subdomain: '_acme-challenge', domain_id: 11 });
+      writeFileSync(created, '42', { flag: 'wx' });
+      result = 42;
+    } else if (url === 'https://api.beget.com/api/dns/getData') {
+      if (input.fqdn === 'example.test') {
+        result = {
+          fqdn: input.fqdn,
+          is_beget_dns: true,
+          is_under_control: true,
+          is_subdomain: false,
+          set_type: 1,
+        };
+      } else {
+        assert.equal(input.fqdn, fqdn);
+        if (!existsSync(created))
+          return Response.json({
+            status: 'success',
+            answer: { status: 'error', errors: [{ error_code: 'METHOD_FAILED' }] },
+          });
+        const { A, MX, TXT } = current();
+        result = {
+          fqdn,
+          is_beget_dns: false,
+          is_under_control: false,
+          is_subdomain: true,
+          set_type: 1,
+          records: {
+            A: A.map(({ value, ttl }) => ({ address: value, ttl })),
+            MX: MX.map(({ value, priority, ttl }) => ({ exchange: value, preference: priority, ttl })),
+            TXT: TXT.map(({ value, ttl }) => ({ txtdata: value, ttl: ttl ?? 600 })),
+          },
+        };
+      }
     } else {
       assert.equal(url, 'https://api.beget.com/api/dns/changeRecords');
+      assert.equal(input.fqdn, fqdn);
+      assert.ok(existsSync(created));
       const records = input.records;
       assert.deepEqual(records.A, original.A);
+      assert.deepEqual(records.MX, original.MX);
       assert.deepEqual(records.TXT[0], original.TXT[0]);
       appendFileSync('/tmp/writes', records.TXT.length + '\n');
       writeFileSync(file, JSON.stringify(records));

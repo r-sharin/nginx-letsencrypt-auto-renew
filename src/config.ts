@@ -95,6 +95,9 @@ export class Config {
   private declared = new Map<string, string[]>();
   groups = new Map<string, Group>();
   private providers = new Map<string, Provider>([['beget', provider('beget', {})]]);
+  getProvider(name: string) {
+    return this.providers.get(name);
+  }
   constructor(source: string) {
     const doc = mapping(parse(source, { maxAliasCount: 50, prettyErrors: false }) ?? {}, 'config');
     for (const key of Object.keys(doc))
@@ -136,7 +139,7 @@ export class Config {
   }
   private attach(name: string, host: string, p: Policy) {
     if (p.ssl === 'off') return;
-    const provider = p.dns_provider ? this.providers.get(p.dns_provider) : undefined;
+    const provider = p.dns_provider ? this.getProvider(p.dns_provider) : undefined;
     if (p.challenge === 'dns-01') {
       if (!provider || !['auto', 'letsencrypt'].includes(p.ssl))
         throw Error(name + ': dns-01 requires a known dns_provider and ssl auto or letsencrypt');

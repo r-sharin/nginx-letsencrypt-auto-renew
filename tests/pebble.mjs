@@ -46,7 +46,7 @@ const result = spawnSync(
     'none',
     '--volume',
     '/var/lib/nginx-auto-ssl',
-    ...(upgrade ? ['--env', 'UPGRADE_FROM=0.3.3'] : []),
+    ...(upgrade ? ['--env', 'UPGRADE_FROM=0.4.0'] : []),
     '--add-host',
     'one.test:127.0.0.1',
     '--add-host',

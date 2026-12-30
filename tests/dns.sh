@@ -56,6 +56,9 @@ wait_for() {
   exit 1
 }
 trap 'cat server.log status.json zone.json; tail -30 ca.log' EXIT
+if node --import /tmp/mock.mjs /opt/nginx-auto-ssl/dist/index.js check-beget example.test >check.log 2>&1; then exit 1; fi
+grep -q METHOD_FAILED check.log
+test ! -e created
 start
 wait_for wildcard waiting_dns
 grep -q '"dns_provider": "beget"' status.json
@@ -72,6 +75,8 @@ timeout 10 nginx-auto-ssl reload
 wait_for one.test valid
 wait_for wildcard waiting_dns
 test "$(cat writes)" = 3
+test "$(cat created)" = 42
+node --import /tmp/mock.mjs /opt/nginx-auto-ssl/dist/index.js check-beget '*.example.test' | grep -q 'OK'
 sha256sum /var/lib/nginx-auto-ssl/_environments/custom-*/_state/orders/wildcard.json >order.sha256
 stop
 start
@@ -107,4 +112,4 @@ test "$(cat writes)" = "$(printf '3\n1\n3\n1')"
 if grep -r -q 'private-api-value' /var/lib/nginx-auto-ssl server.log status.json; then exit 1; fi
 stop
 trap - EXIT
-echo 'Beget DNS-01, two TXT values, concurrent HTTP-01, restart, wildcard SAN and cleanup OK'
+echo 'Beget DNS-01, automatic subdomain, two TXT values, concurrent HTTP-01, restart, wildcard SAN and cleanup OK'
